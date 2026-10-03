@@ -213,9 +213,8 @@ fn page(
         ])),
         Rect::new(body.x, area.y + 1, width, 1),
     );
-    if items.is_some()
-        && (footer == SERVICES || footer == ACTIONS || (footer == EMPTY && !count.is_empty()))
-    {
+    // The initial loading skeleton keeps this line so loaded content only fills in.
+    if items.is_some() && shared_list(footer) {
         frame.render_widget(
             Paragraph::new("─".repeat(usize::from(width))).style(muted()),
             Rect::new(body.x, body.bottom(), width, 1),

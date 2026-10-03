@@ -58,7 +58,13 @@ async fn run_loop(
         initial_loading: true,
         ..MainUi::default()
     };
-    let mut refresh: Option<tokio::task::JoinHandle<Result<Response>>> = None;
+    const REFRESH_INTERVAL: Duration = Duration::from_millis(250);
+    let mut refresh = Some(spawn_refresh(&paths));
+    let mut next_refresh = Instant::now() + REFRESH_INTERVAL;
+    // Give a responsive manager a moment so the first frame already shows the list.
+    wait_for_input(Duration::from_millis(150), refresh.as_ref(), |timeout| {
+        event::poll(timeout).context("poll terminal event")
+    })?;
     let mut crash_prompt: Option<CrashLogPrompt> = None;
     let mut pending_action: Option<PendingLifecycleAction> = None;
     let mut exit_when_idle = false;
@@ -99,16 +105,9 @@ async fn run_loop(
                 .and_then(|result| result);
             ui.complete_refresh(result);
         }
-        if pending_action.is_none() && refresh.is_none() {
-            let paths = paths.clone();
-            refresh = Some(tokio::spawn(async move {
-                tokio::time::timeout(
-                    Duration::from_secs(2),
-                    client::request(&paths, Request::List),
-                )
-                .await
-                .context("manager did not respond within two seconds")?
-            }));
+        if pending_action.is_none() && refresh.is_none() && Instant::now() >= next_refresh {
+            refresh = Some(spawn_refresh(&paths));
+            next_refresh = Instant::now() + REFRESH_INTERVAL;
         }
         let progress = pending_action
             .as_ref()
@@ -123,7 +122,14 @@ async fn run_loop(
                 draw_main(frame, &mut ui, &progress);
             }
         })?;
-        if !event::poll(Duration::from_millis(250)).context("poll terminal event")? {
+        let wait = if refresh.is_none() && pending_action.is_none() {
+            next_refresh.saturating_duration_since(Instant::now())
+        } else {
+            REFRESH_INTERVAL
+        };
+        if !wait_for_input(wait, refresh.as_ref(), |timeout| {
+            event::poll(timeout).context("poll terminal event")
+        })? {
             continue;
         }
         let Event::Key(key) = event::read().context("read terminal event")? else {
@@ -264,6 +270,41 @@ async fn run_loop(
                     _ => unreachable!("lifecycle actions handled above"),
                 }
             }
+        }
+    }
+}
+
+fn spawn_refresh(paths: &ServedPaths) -> tokio::task::JoinHandle<Result<Response>> {
+    let paths = paths.clone();
+    tokio::spawn(async move {
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            client::request(&paths, Request::List),
+        )
+        .await
+        .context("manager did not respond within two seconds")?
+    })
+}
+
+/// Waits up to `timeout` for terminal input. While `refresh` is in flight, polls in short
+/// slices and returns `false` as soon as it finishes, so its result is drawn without delay.
+fn wait_for_input<T>(
+    timeout: Duration,
+    refresh: Option<&tokio::task::JoinHandle<T>>,
+    mut poll: impl FnMut(Duration) -> Result<bool>,
+) -> Result<bool> {
+    const SLICE: Duration = Duration::from_millis(16);
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let Some(refresh) = refresh else {
+            return poll(remaining);
+        };
+        if refresh.is_finished() || remaining.is_zero() {
+            return Ok(false);
+        }
+        if poll(remaining.min(SLICE))? {
+            return Ok(true);
         }
     }
 }
@@ -997,6 +1038,42 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn input_wait_returns_when_refresh_finishes() {
+        let quick = tokio::spawn(async {});
+        let started = Instant::now();
+        let ready = wait_for_input(Duration::from_secs(5), Some(&quick), |timeout| {
+            std::thread::sleep(timeout);
+            Ok(false)
+        })
+        .unwrap();
+        assert!(!ready);
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        let slow = tokio::spawn(tokio::time::sleep(Duration::from_secs(60)));
+        let started = Instant::now();
+        let mut polls = 0;
+        let ready = wait_for_input(Duration::from_millis(100), Some(&slow), |timeout| {
+            polls += 1;
+            std::thread::sleep(timeout);
+            Ok(false)
+        })
+        .unwrap();
+        assert!(!ready);
+        assert!(polls > 1);
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        slow.abort();
+
+        let mut seen = None;
+        let ready = wait_for_input::<()>(Duration::from_millis(250), None, |timeout| {
+            seen = Some(timeout);
+            Ok(true)
+        })
+        .unwrap();
+        assert!(ready);
+        assert!(seen.unwrap() > Duration::from_millis(200));
+    }
+
     #[test]
     fn initial_loading_stays_blank_until_refresh_completes() {
         for width in [40, 80, 120] {
@@ -1028,6 +1105,9 @@ mod tests {
                     .take(3)
                     .all(|line| line.trim().is_empty())
             );
+            let skeleton: Vec<String> = text.lines().map(str::to_owned).collect();
+            let separator = skeleton.iter().position(|line| line.contains("──"));
+            assert!(separator.is_some(), "{text}");
             for key in [
                 KeyCode::Enter,
                 KeyCode::Char('a'),
@@ -1050,6 +1130,16 @@ mod tests {
                 .unwrap();
             assert!(buffer_text(&terminal).contains("No services"));
             assert!(buffer_text(&terminal).contains("0 services"));
+            // Loading only fills in content; the separator and footer stay in place.
+            let loaded = buffer_text(&terminal);
+            assert_eq!(
+                loaded.lines().position(|line| line.contains("──")),
+                separator
+            );
+            assert_eq!(
+                loaded.lines().position(|line| line.contains("esc/q quit")),
+                skeleton.iter().position(|line| line.contains("esc/q quit"))
+            );
         }
         for result in [
             Ok(Response::Ok),

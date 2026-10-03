@@ -1052,15 +1052,16 @@ mod tests {
 
         let slow = tokio::spawn(tokio::time::sleep(Duration::from_secs(60)));
         let started = Instant::now();
-        let mut polls = 0;
+        // A loaded machine may oversleep, so check each slice instead of counting polls.
+        let mut longest = Duration::ZERO;
         let ready = wait_for_input(Duration::from_millis(100), Some(&slow), |timeout| {
-            polls += 1;
+            longest = longest.max(timeout);
             std::thread::sleep(timeout);
             Ok(false)
         })
         .unwrap();
         assert!(!ready);
-        assert!(polls > 1);
+        assert!(longest <= Duration::from_millis(16));
         assert!(started.elapsed() >= Duration::from_millis(100));
         slow.abort();
 

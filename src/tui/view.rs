@@ -1035,11 +1035,9 @@ fn draw_services(frame: &mut Frame<'_>, ui: &mut MainUi, notice: Option<&Notice>
             let thumb = (body_height * body_height / visible.len()).max(1);
             let max_scroll = visible.len() - body_height;
             let max_offset = body_height - thumb;
-            let offset = if max_scroll == 0 {
-                0
-            } else {
-                ui.list_scroll * max_offset / max_scroll
-            };
+            let offset = (ui.list_scroll * max_offset)
+                .checked_div(max_scroll)
+                .unwrap_or(0);
             for row in 0..body_height {
                 let active = (offset..offset + thumb).contains(&row);
                 frame.render_widget(

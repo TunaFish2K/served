@@ -313,12 +313,17 @@ Explicit --help retains its normal text format.
 
 # TUI CONTROLS
 
-Use Up/Down or j/k to select a service, s to start, x to stop, r to restart, d to disable,
+Use Up/Down or j/k to select a service, PageUp/PageDown or Ctrl+U/Ctrl+D to scroll by page or half-page,
+and Home/g or End/G to jump to the first or last service.
+Press / to search by service name or directory path (Enter applies the filter, Escape clears it),
+f to cycle state filters (all, running, issues, stopped), and o to toggle sorting by name or state.
+Press s to start, x to stop, r to restart, d to disable,
 a to attach, e to edit the registered configuration, and h to browse history.
 Enter opens the action menu; ? opens contextual help.
 Disable requires confirmation and defaults to Cancel.
-Use q or Escape to leave a view.
+Use Escape to clear an active filter or leave a view, and q to leave or quit.
 The borderless layout requires at least 40 columns and 10 rows.
+Wide terminals show directory paths alongside service status and a scrollbar when the list overflows.
 Full service details are in the actions page help; PageUp/PageDown scroll the help.
 While the manager is unavailable, the list is marked stale and service actions are blocked.
 Success messages clear after three seconds; errors remain until dismissed.

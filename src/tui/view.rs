@@ -8,7 +8,10 @@ use ratatui::{
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use super::model::{HistoryView, MainUi, Notice, Page, Reader, ServiceAction, Tone};
+use super::model::{
+    HistoryView, MainUi, Notice, Page, Reader, ServiceAction, SortOrder, StateFilter, Tone,
+    display_path, kind_name, state_name,
+};
 use crate::protocol::{HistoryRecord, ServiceInfo, ServiceKind, ServiceState};
 
 pub(super) fn colors_enabled() -> bool {
@@ -55,7 +58,17 @@ pub(super) fn usable(area: Rect) -> bool {
 }
 /// Key/description pairs keep styling and cell-width measurement in one place.
 pub(super) type Footer = &'static [(&'static str, &'static str)];
-pub(super) const SERVICES: Footer = &[("enter", "actions"), ("?", "help"), ("esc/q", "quit")];
+pub(super) const SERVICES: Footer = &[
+    ("/", "find"),
+    ("enter", "open"),
+    ("?", "help"),
+    ("q", "quit"),
+];
+pub(super) const SERVICES_SEARCH: Footer =
+    &[("↑↓", "select"), ("enter", "apply"), ("esc", "cancel")];
+pub(super) const SERVICES_FILTERED: Footer = &[("enter", "open"), ("?", "help"), ("esc", "clear")];
+pub(super) const SERVICES_FILTERED_EMPTY: Footer =
+    &[("/", "find"), ("?", "help"), ("esc", "clear")];
 pub(super) const EMPTY: Footer = &[("?", "help"), ("esc/q", "quit")];
 pub(super) const ACTIONS: Footer = &[("enter", "select"), ("?", "help"), ("esc/q", "back")];
 pub(super) const CONFIRM: Footer = &[("enter", "select"), ("?", "help"), ("esc/q", "cancel")];
@@ -79,7 +92,12 @@ fn footer_width(footer: Footer) -> usize {
 }
 
 fn shared_list(footer: Footer) -> bool {
-    footer == SERVICES || footer == ACTIONS || footer == EMPTY
+    footer == SERVICES
+        || footer == SERVICES_SEARCH
+        || footer == SERVICES_FILTERED
+        || footer == SERVICES_FILTERED_EMPTY
+        || footer == ACTIONS
+        || footer == EMPTY
 }
 
 fn footer_rows(width: u16, footer: Footer, items: Option<usize>) -> u16 {
@@ -95,9 +113,10 @@ fn footer_rows(width: u16, footer: Footer, items: Option<usize>) -> u16 {
     }
 }
 
-fn work_width(area: Rect, items: Option<usize>) -> u16 {
+fn work_width(area: Rect, footer: Footer, items: Option<usize>) -> u16 {
     if items.is_some() {
-        inner_width(area).min(76)
+        let max = if shared_list(footer) { 104 } else { 76 };
+        inner_width(area).min(max)
     } else {
         inner_width(area)
     }
@@ -106,7 +125,7 @@ fn work_width(area: Rect, items: Option<usize>) -> u16 {
 pub(super) fn body_rows(area: Rect, footer: Footer, items: Option<usize>) -> usize {
     let available = usize::from(
         area.height
-            .saturating_sub(5 + footer_rows(work_width(area, items), footer, items)),
+            .saturating_sub(5 + footer_rows(work_width(area, footer, items), footer, items)),
     )
     .max(1);
     items.map_or(available, |count| {
@@ -128,7 +147,12 @@ pub(super) fn management_geometry(area: Rect, count: usize) -> (u16, u16, u16) {
     let separator = area.y + 3 + rows as u16;
     (
         separator,
-        separator + footer_rows(work_width(area, Some(count)), SERVICES, Some(count)),
+        separator
+            + footer_rows(
+                work_width(area, SERVICES, Some(count)),
+                SERVICES,
+                Some(count),
+            ),
         list_gap(rows, SERVICES, Some(count)) as u16,
     )
 }
@@ -156,6 +180,14 @@ pub(super) fn main_footer(ui: &MainUi) -> Footer {
     } else {
         match ui.page {
             Page::Services if ui.services.is_empty() => EMPTY,
+            Page::Services if ui.search_editing => SERVICES_SEARCH,
+            Page::Services if ui.has_active_filter() => {
+                if ui.visible_indices().is_empty() {
+                    SERVICES_FILTERED_EMPTY
+                } else {
+                    SERVICES_FILTERED
+                }
+            }
             Page::Services => SERVICES,
             Page::Actions { .. } => ACTIONS,
             Page::ConfirmDisable { .. } => CONFIRM,
@@ -164,6 +196,7 @@ pub(super) fn main_footer(ui: &MainUi) -> Footer {
 }
 
 struct PageAreas {
+    header: Rect,
     body: Rect,
     detail: Rect,
 }
@@ -183,7 +216,8 @@ fn page(
         return None;
     }
     let margin = if area.width < 80 { 1 } else { 2 };
-    let width = work_width(area, items);
+    let width = work_width(area, footer, items);
+    let header = Rect::new(area.x + margin, area.y + 1, width, 1);
     let body = Rect::new(
         area.x + margin,
         area.y + 3,
@@ -196,23 +230,25 @@ fn page(
         width,
         footer_rows(width, footer, items),
     );
-    let count = if count.is_empty() {
-        String::new()
-    } else {
-        format!(" · {count}")
-    };
-    let title = clip(
-        title,
-        usize::from(width).saturating_sub(count.width()),
-        false,
-    );
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(title, tone_style(tone).add_modifier(Modifier::BOLD)),
-            Span::styled(&count, muted()),
-        ])),
-        Rect::new(body.x, area.y + 1, width, 1),
-    );
+    if !title.is_empty() {
+        let count = if count.is_empty() {
+            String::new()
+        } else {
+            format!(" · {count}")
+        };
+        let title = clip(
+            title,
+            usize::from(width).saturating_sub(count.width()),
+            false,
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(title, tone_style(tone).add_modifier(Modifier::BOLD)),
+                Span::styled(&count, muted()),
+            ])),
+            header,
+        );
+    }
     // The initial loading skeleton keeps this line so loaded content only fills in.
     if items.is_some() && shared_list(footer) {
         frame.render_widget(
@@ -224,6 +260,7 @@ fn page(
     let keys = Rect::new(body.right() - width, footer_area.bottom() - 1, width, 1);
     frame.render_widget(Paragraph::new(footer_line(footer)), keys);
     Some(PageAreas {
+        header,
         body: Rect {
             height: body.height - list_gap(usize::from(body.height), footer, items) as u16,
             ..body
@@ -506,8 +543,15 @@ pub(super) fn draw_main(frame: &mut Frame<'_>, ui: &mut MainUi, progress: &str) 
     let viewport = (frame.area().width, frame.area().height);
     let visible_rows = main_rows(frame.area(), ui);
     if ui.viewport != viewport {
-        if let Page::Actions { selected, scroll } = &mut ui.page {
-            *scroll = selected.saturating_sub(visible_rows.saturating_sub(1));
+        match &mut ui.page {
+            Page::Services => {
+                let len = ui.visible_indices().len();
+                ui.clamp_list_scroll(len, visible_rows);
+            }
+            Page::Actions { selected, scroll } => {
+                *scroll = selected.saturating_sub(visible_rows.saturating_sub(1));
+            }
+            Page::ConfirmDisable { .. } => {}
         }
         ui.viewport = viewport;
     }
@@ -516,18 +560,15 @@ pub(super) fn draw_main(frame: &mut Frame<'_>, ui: &mut MainUi, progress: &str) 
         .as_ref()
         .or_else(|| ui.notice(std::time::Instant::now()))
         .cloned();
-    let service = ui.services.get(ui.selected);
+    if matches!(ui.page, Page::Services) {
+        draw_services(frame, ui, notice.as_ref());
+        return;
+    }
+    let service = ui.selected_service().cloned();
     match &mut ui.page {
-        Page::Services => draw_services(
-            frame,
-            &ui.services,
-            ui.selected,
-            ui.initial_loading,
-            ui.unavailable.is_some(),
-            notice.as_ref(),
-        ),
+        Page::Services => unreachable!(),
         Page::Actions { selected, scroll } => {
-            let Some(service) = service else {
+            let Some(service) = service.as_ref() else {
                 return;
             };
             let Some(areas) = page(
@@ -611,7 +652,7 @@ pub(super) fn draw_main(frame: &mut Frame<'_>, ui: &mut MainUi, progress: &str) 
         }
 
         Page::ConfirmDisable { confirm, .. } => {
-            let Some(service) = service else {
+            let Some(service) = service.as_ref() else {
                 return;
             };
             let Some(areas) = page(
@@ -662,44 +703,247 @@ pub(super) fn draw_main(frame: &mut Frame<'_>, ui: &mut MainUi, progress: &str) 
     }
 }
 
-fn draw_services(
+fn draw_services_header(
     frame: &mut Frame<'_>,
-    services: &[ServiceInfo],
-    selected: usize,
-    initial_loading: bool,
-    stale: bool,
-    notice: Option<&Notice>,
+    area: Rect,
+    ui: &MainUi,
+    visible_len: usize,
+    overflow: bool,
 ) {
-    let count = if initial_loading {
-        String::new()
-    } else if stale {
-        "stale".to_owned()
+    let total = ui.services.len();
+    let stale = ui.unavailable.is_some();
+    let position = if !ui.initial_loading && overflow && visible_len > 0 {
+        format!("{}/{visible_len}", ui.selected + 1)
     } else {
-        format!(
-            "{} {}",
-            services.len(),
-            if services.len() == 1 {
-                "service"
-            } else {
-                "services"
-            }
-        )
+        String::new()
     };
-    let footer = if services.is_empty() { EMPTY } else { SERVICES };
-    let Some(areas) = page(
-        frame,
+    let width = usize::from(area.width);
+    let pos_width = position.width();
+    let show_pos = !position.is_empty() && width >= 6 + 2 + pos_width;
+    let left_limit = if show_pos {
+        width - pos_width - 2
+    } else {
+        width
+    };
+    let mut spans = vec![Span::styled(
         "served",
-        &count,
-        footer,
-        Some(services.len()),
-        Tone::Accent,
-    ) else {
-        return;
-    };
-    if initial_loading {
+        tone_style(Tone::Accent).add_modifier(Modifier::BOLD),
+    )];
+    let mut used = "served".width();
+    if !ui.initial_loading {
+        let count_text = if stale {
+            " · stale".to_owned()
+        } else if ui.has_active_filter() {
+            format!(
+                " · {visible_len}/{total} {}",
+                if total == 1 { "service" } else { "services" }
+            )
+        } else {
+            format!(
+                " · {total} {}",
+                if total == 1 { "service" } else { "services" }
+            )
+        };
+        let clipped_count = clip(&count_text, left_limit.saturating_sub(used), false);
+        used += clipped_count.width();
+        spans.push(Span::styled(clipped_count, muted()));
+        if !stale && total > 0 {
+            let mut failed = 0_usize;
+            let mut restarting = 0_usize;
+            let mut starting = 0_usize;
+            let mut running = 0_usize;
+            let mut stopped = 0_usize;
+            for service in &ui.services {
+                match service.state {
+                    ServiceState::Failed => failed += 1,
+                    ServiceState::Restarting => restarting += 1,
+                    ServiceState::Starting => starting += 1,
+                    ServiceState::Running => running += 1,
+                    ServiceState::Stopped => stopped += 1,
+                }
+            }
+            let segments = [
+                (failed, "failed", tone_style(Tone::Error)),
+                (restarting, "restarting", tone_style(Tone::Warning)),
+                (starting, "starting", tone_style(Tone::Warning)),
+                (running, "running", tone_style(Tone::Success)),
+                (stopped, "stopped", muted()),
+            ];
+            for (count, label, style) in segments {
+                if count == 0 {
+                    continue;
+                }
+                let text = format!("{count} {label}");
+                let needed = 3 + text.width();
+                if used + needed <= left_limit {
+                    spans.push(Span::styled(" · ", muted()));
+                    spans.push(Span::styled(text, style));
+                    used += needed;
+                }
+            }
+        }
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    if show_pos {
+        frame.render_widget(
+            Paragraph::new(position).style(muted()),
+            Rect::new(area.right() - pos_width as u16, area.y, pos_width as u16, 1),
+        );
+    }
+}
+
+fn filter_style(filter: StateFilter) -> Style {
+    match filter {
+        StateFilter::Running => tone_style(Tone::Success),
+        StateFilter::Issues => tone_style(Tone::Warning),
+        StateFilter::Stopped | StateFilter::All => Style::default(),
+    }
+}
+
+fn draw_view_bar(frame: &mut Frame<'_>, area: Rect, ui: &MainUi) {
+    let width = usize::from(area.width);
+    if width == 0 {
         return;
     }
-    if services.is_empty() {
+    if ui.search_editing {
+        let mut right_parts = Vec::new();
+        if ui.state_filter != StateFilter::All {
+            right_parts.push(format!("filter: {}", ui.state_filter.label()));
+        }
+        if ui.sort_order != SortOrder::Name {
+            right_parts.push(format!("sort: {}", ui.sort_order.label()));
+        }
+        let right = right_parts.join(" · ");
+        let show_right = !right.is_empty() && width >= right.width() + 14;
+        let left_width = if show_right {
+            width - right.width() - 2
+        } else {
+            width
+        };
+        let query_width = left_width.saturating_sub(2).max(1);
+        let cursor = ui.search_cursor.min(ui.search.len());
+        let before = &ui.search[..cursor];
+        let after = &ui.search[cursor..];
+        let (cursor_glyph, rest) = if let Some(first) = after.graphemes(true).next() {
+            (first, &after[first.len()..])
+        } else {
+            (" ", "")
+        };
+        let cursor_w = cursor_glyph.width().max(1);
+        let before_display = if before.width() + cursor_w + rest.width() <= query_width {
+            before.to_owned()
+        } else {
+            clip(before, query_width.saturating_sub(cursor_w), true)
+        };
+        let rest_budget = query_width.saturating_sub(before_display.width() + cursor_w);
+        let rest_display = if rest.width() <= rest_budget {
+            rest.to_owned()
+        } else if rest_budget > 0 {
+            clip(rest, rest_budget, false)
+        } else {
+            String::new()
+        };
+        let mut spans = vec![
+            Span::styled("/ ", tone_style(Tone::Accent)),
+            Span::raw(before_display),
+            Span::styled(cursor_glyph.to_owned(), selected_style()),
+        ];
+        if !rest_display.is_empty() {
+            spans.push(Span::raw(rest_display));
+        }
+        frame.render_widget(
+            Paragraph::new(Line::from(spans)),
+            Rect::new(area.x, area.y, left_width as u16, 1),
+        );
+        if show_right {
+            let right_w = right.width() as u16;
+            frame.render_widget(
+                Paragraph::new(right).style(muted()),
+                Rect::new(area.right() - right_w, area.y, right_w, 1),
+            );
+        }
+        return;
+    }
+
+    let mut spans = Vec::new();
+    let mut used = 0_usize;
+    let query = ui.search.trim();
+    let mut suffix_width = 0_usize;
+    if ui.state_filter != StateFilter::All {
+        suffix_width += "filter: ".width() + ui.state_filter.label().width();
+    }
+    if ui.sort_order != SortOrder::Name {
+        if suffix_width > 0 {
+            suffix_width += 3;
+        }
+        suffix_width += "sort: ".width() + ui.sort_order.label().width();
+    }
+    if !query.is_empty() {
+        let reserve = if suffix_width > 0 {
+            (suffix_width + 3).min(width.saturating_sub(6))
+        } else {
+            0
+        };
+        let budget = width.saturating_sub(2 + reserve);
+        let clipped = clip(query, budget, false);
+        spans.push(Span::styled("/ ", tone_style(Tone::Accent)));
+        used += 2 + clipped.width();
+        spans.push(Span::raw(clipped));
+    }
+    if ui.state_filter != StateFilter::All {
+        let sep = if used > 0 { 3 } else { 0 };
+        let needed = sep + "filter: ".width() + ui.state_filter.label().width();
+        if used + needed <= width {
+            if sep > 0 {
+                spans.push(Span::styled(" · ", muted()));
+            }
+            spans.push(Span::styled("filter: ", muted()));
+            spans.push(Span::styled(
+                ui.state_filter.label(),
+                filter_style(ui.state_filter),
+            ));
+            used += needed;
+        }
+    }
+    if ui.sort_order != SortOrder::Name {
+        let sep = if used > 0 { 3 } else { 0 };
+        let needed = sep + "sort: ".width() + ui.sort_order.label().width();
+        if used + needed <= width {
+            if sep > 0 {
+                spans.push(Span::styled(" · ", muted()));
+            }
+            spans.push(Span::styled("sort: ", muted()));
+            spans.push(Span::styled(
+                ui.sort_order.label(),
+                tone_style(Tone::Accent),
+            ));
+        }
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn draw_services(frame: &mut Frame<'_>, ui: &mut MainUi, notice: Option<&Notice>) {
+    let stale = ui.unavailable.is_some();
+    let visible = ui.visible_indices();
+    let footer = main_footer(ui);
+    let Some(areas) = page(frame, "", "", footer, Some(ui.services.len()), Tone::Accent) else {
+        return;
+    };
+    let body_height = usize::from(areas.body.height);
+    ui.clamp_list_scroll(visible.len(), body_height);
+    let overflow = !ui.initial_loading && visible.len() > body_height;
+    draw_services_header(frame, areas.header, ui, visible.len(), overflow);
+    if ui.initial_loading {
+        return;
+    }
+    if ui.has_view_bar() {
+        draw_view_bar(
+            frame,
+            Rect::new(areas.body.x, areas.body.y - 1, areas.body.width, 1),
+            ui,
+        );
+    }
+    if ui.services.is_empty() {
         let message = if stale {
             "Manager unavailable. Retrying…"
         } else {
@@ -713,65 +957,106 @@ fn draw_services(
             }),
             areas.body,
         );
+    } else if visible.is_empty() {
+        let message = wrapped(
+            "No matching services. Press esc to clear filter.",
+            usize::from(areas.body.width),
+        )
+        .into_iter()
+        .map(Line::from)
+        .collect::<Vec<_>>();
+        frame.render_widget(Paragraph::new(message).style(muted()), areas.body);
     } else {
-        let name_width = services
+        let scrollbar_cols = if overflow { 2 } else { 0 };
+        let max_name = if areas.body.width >= 80 { 32 } else { 24 };
+        let name_width = ui
+            .services
             .iter()
             .map(|service| service.name.width())
             .max()
             .unwrap_or(0)
-            .clamp(10, 24)
-            .min(usize::from(areas.body.width.saturating_sub(13)));
-        let items = services
+            .clamp(10, max_name)
+            .min(
+                usize::from(areas.body.width)
+                    .saturating_sub(13 + scrollbar_cols)
+                    .max(1),
+            );
+        let path_width =
+            usize::from(areas.body.width).saturating_sub(name_width + 15 + scrollbar_cols);
+        let show_path = path_width >= 14;
+        let plain_inset = Style::default()
+            .fg(Color::Reset)
+            .bg(Color::Reset)
+            .remove_modifier(Modifier::REVERSED);
+        let lines: Vec<Line<'static>> = visible
             .iter()
-            .map(|service| {
+            .enumerate()
+            .skip(ui.list_scroll)
+            .take(body_height)
+            .map(|(row_index, &service_index)| {
+                let service = &ui.services[service_index];
                 let name = clip(&service.name, name_width, false);
                 let spacing = " ".repeat(name_width.saturating_sub(name.width()) + 1);
-                ListItem::new(Line::from(vec![
-                    Span::raw(format!("{name}{spacing}")),
-                    Span::styled(state_name(&service.state), state_style(&service.state)),
-                ]))
+                let state = state_name(&service.state);
+                let mut spans = vec![Span::styled("  ", plain_inset)];
+                if row_index == ui.selected {
+                    spans.push(Span::styled(
+                        format!("{name}{spacing}{state}"),
+                        selected_style(),
+                    ));
+                } else {
+                    spans.push(Span::raw(format!("{name}{spacing}")));
+                    spans.push(Span::styled(state, state_style(&service.state)));
+                }
+                if show_path {
+                    let state_pad = " ".repeat(10usize.saturating_sub(state.width()) + 2);
+                    let path = display_path(&service.directory);
+                    let inline_path = if service.kind == ServiceKind::Run {
+                        let suffix = " · run";
+                        let clipped = clip(&path, path_width.saturating_sub(suffix.width()), true);
+                        format!("{clipped}{suffix}")
+                    } else {
+                        clip(&path, path_width, true)
+                    };
+                    spans.push(Span::raw(state_pad));
+                    spans.push(Span::styled(inline_path, muted()));
+                }
+                Line::from(spans)
             })
             .collect();
-        // Keep names and states together, like the compact action menu.
-        let state = list(
-            frame,
+        frame.render_widget(
+            Paragraph::new(lines),
             Rect {
-                width: (name_width + 13) as u16,
+                width: areas.body.width.saturating_sub(scrollbar_cols as u16),
                 ..areas.body
             },
-            items,
-            selected,
         );
-        // List highlights its full width; leave padding after the status plain.
-        if let Some(service) = services.get(selected) {
-            let row = selected.saturating_sub(state.offset());
-            if row < usize::from(areas.body.height) {
-                let y = areas.body.y + row as u16;
-                let end = areas.body.x + (name_width + 3) as u16;
-                for x in end + state_name(&service.state).width() as u16..end + 10 {
-                    frame.buffer_mut()[(x, y)]
-                        .modifier
-                        .remove(Modifier::REVERSED);
-                }
+        if overflow {
+            let thumb = (body_height * body_height / visible.len()).max(1);
+            let max_scroll = visible.len() - body_height;
+            let max_offset = body_height - thumb;
+            let offset = if max_scroll == 0 {
+                0
+            } else {
+                ui.list_scroll * max_offset / max_scroll
+            };
+            for row in 0..body_height {
+                let active = (offset..offset + thumb).contains(&row);
+                frame.render_widget(
+                    Paragraph::new(if active { "┃" } else { "│" }).style(if active {
+                        tone_style(Tone::Accent)
+                    } else {
+                        muted()
+                    }),
+                    Rect::new(areas.body.right() - 1, areas.body.y + row as u16, 1, 1),
+                );
             }
         }
     }
-    draw_service_detail(frame, areas.detail, services.get(selected), stale, notice);
-}
-
-fn display_path(directory: &str) -> String {
-    std::env::var("HOME")
-        .ok()
-        .and_then(|home| {
-            if directory == home {
-                Some("~".to_owned())
-            } else {
-                directory
-                    .strip_prefix(&format!("{home}/"))
-                    .map(|rest| format!("~/{rest}"))
-            }
-        })
-        .unwrap_or_else(|| directory.to_owned())
+    let selected_service = visible
+        .get(ui.selected)
+        .and_then(|&index| ui.services.get(index));
+    draw_service_detail(frame, areas.detail, selected_service, stale, notice);
 }
 
 fn draw_service_detail(
@@ -819,22 +1104,6 @@ fn state_style(state: &ServiceState) -> Style {
         ServiceState::Starting | ServiceState::Restarting => tone_style(Tone::Warning),
         ServiceState::Failed => tone_style(Tone::Error),
         ServiceState::Stopped => Style::default(),
-    }
-}
-
-fn state_name(state: &ServiceState) -> &'static str {
-    match state {
-        ServiceState::Starting => "starting",
-        ServiceState::Running => "running",
-        ServiceState::Restarting => "restarting",
-        ServiceState::Stopped => "stopped",
-        ServiceState::Failed => "failed",
-    }
-}
-fn kind_name(kind: &ServiceKind) -> &'static str {
-    match kind {
-        ServiceKind::Enabled => "enabled",
-        ServiceKind::Run => "run",
     }
 }
 
@@ -980,7 +1249,18 @@ mod tests {
     #[test]
     fn footers_align_and_match_paging_height_at_every_transition() {
         for footer in [
-            SERVICES, EMPTY, ACTIONS, CONFIRM, HISTORY, CONTENT, HELP, ERROR, CRASH,
+            SERVICES,
+            SERVICES_SEARCH,
+            SERVICES_FILTERED,
+            SERVICES_FILTERED_EMPTY,
+            EMPTY,
+            ACTIONS,
+            CONFIRM,
+            HISTORY,
+            CONTENT,
+            HELP,
+            ERROR,
+            CRASH,
         ] {
             let threshold = footer_width(footer) as u16 + 24;
             for width in [40, (threshold - 1).max(40), threshold.max(40), 80, 120] {

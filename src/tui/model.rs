@@ -1,12 +1,179 @@
 use std::{future::Future, path::PathBuf};
 
 use anyhow::Result;
-use crossterm::event::KeyCode;
+use crossterm::event::{KeyCode, KeyModifiers};
 use tokio::task::JoinHandle;
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
+
+use crate::protocol::{ServiceInfo, ServiceKind, ServiceState};
 
 pub(super) fn is_help_key(key: KeyCode) -> bool {
     matches!(key, KeyCode::Char('?' | '？'))
+}
+
+pub(super) fn display_path(directory: &str) -> String {
+    std::env::var("HOME")
+        .ok()
+        .and_then(|home| {
+            if directory == home {
+                Some("~".to_owned())
+            } else {
+                directory
+                    .strip_prefix(&format!("{home}/"))
+                    .map(|rest| format!("~/{rest}"))
+            }
+        })
+        .unwrap_or_else(|| directory.to_owned())
+}
+
+pub(super) fn state_name(state: &ServiceState) -> &'static str {
+    match state {
+        ServiceState::Starting => "starting",
+        ServiceState::Running => "running",
+        ServiceState::Restarting => "restarting",
+        ServiceState::Stopped => "stopped",
+        ServiceState::Failed => "failed",
+    }
+}
+
+pub(super) fn kind_name(kind: &ServiceKind) -> &'static str {
+    match kind {
+        ServiceKind::Enabled => "enabled",
+        ServiceKind::Run => "run",
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StateFilter {
+    #[default]
+    All,
+    Running,
+    Issues,
+    Stopped,
+}
+
+impl StateFilter {
+    pub(super) fn next(self) -> Self {
+        match self {
+            Self::All => Self::Running,
+            Self::Running => Self::Issues,
+            Self::Issues => Self::Stopped,
+            Self::Stopped => Self::All,
+        }
+    }
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Running => "running",
+            Self::Issues => "issues",
+            Self::Stopped => "stopped",
+        }
+    }
+
+    pub(super) fn matches(self, state: &ServiceState) -> bool {
+        match self {
+            Self::All => true,
+            Self::Running => matches!(state, ServiceState::Running),
+            Self::Issues => matches!(
+                state,
+                ServiceState::Failed | ServiceState::Restarting | ServiceState::Starting
+            ),
+            Self::Stopped => matches!(state, ServiceState::Stopped),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SortOrder {
+    #[default]
+    Name,
+    State,
+}
+
+impl SortOrder {
+    pub(super) fn toggle(self) -> Self {
+        match self {
+            Self::Name => Self::State,
+            Self::State => Self::Name,
+        }
+    }
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::State => "state",
+        }
+    }
+}
+
+fn state_rank(state: &ServiceState) -> u8 {
+    match state {
+        ServiceState::Failed => 0,
+        ServiceState::Restarting => 1,
+        ServiceState::Starting => 2,
+        ServiceState::Running => 3,
+        ServiceState::Stopped => 4,
+    }
+}
+
+fn is_subsequence(needle: &str, haystack: &str) -> bool {
+    let mut chars = haystack.chars();
+    for target in needle.chars() {
+        if !chars.any(|ch| ch == target) {
+            return false;
+        }
+    }
+    true
+}
+
+fn match_service(service: &ServiceInfo, query: &str) -> Option<u8> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Some(0);
+    }
+    let name = service.name.to_lowercase();
+    let path = display_path(&service.directory).to_lowercase();
+    let state = state_name(&service.state);
+    let kind = kind_name(&service.kind);
+    let mut worst_tier = 0_u8;
+    for token in trimmed.split_whitespace() {
+        let token = token.to_lowercase();
+        let tier = if let Some(expected) = token.strip_prefix("state:") {
+            if expected.is_empty() {
+                0
+            } else if expected == "issues" {
+                if StateFilter::Issues.matches(&service.state) {
+                    0
+                } else {
+                    return None;
+                }
+            } else if state.starts_with(expected) {
+                0
+            } else {
+                return None;
+            }
+        } else if let Some(expected) = token.strip_prefix("kind:") {
+            if expected.is_empty() || kind.starts_with(expected) {
+                0
+            } else {
+                return None;
+            }
+        } else if name.starts_with(&token) {
+            0
+        } else if name.contains(&token) {
+            1
+        } else if path.contains(&token) {
+            2
+        } else if is_subsequence(&token, &name) {
+            3
+        } else {
+            return None;
+        };
+        worst_tier = worst_tier.max(tier);
+    }
+    Some(worst_tier)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -297,8 +464,15 @@ pub(super) enum Intent {
 
 #[derive(Default)]
 pub(super) struct MainUi {
-    pub(super) services: Vec<crate::protocol::ServiceInfo>,
+    pub(super) services: Vec<ServiceInfo>,
     pub(super) selected: usize,
+    pub(super) list_scroll: usize,
+    pub(super) search: String,
+    pub(super) search_cursor: usize,
+    pub(super) search_editing: bool,
+    pub(super) state_filter: StateFilter,
+    pub(super) sort_order: SortOrder,
+    pub(super) active_service: Option<String>,
     pub(super) page: Page,
     pub(super) help: Option<Reader>,
     pub(super) message: Option<Reader>,
@@ -320,16 +494,135 @@ impl MainUi {
         }
     }
 
-    pub(super) fn refresh(&mut self, services: Vec<crate::protocol::ServiceInfo>) {
-        let name = self.services.get(self.selected).map(|s| s.name.as_str());
-        let matched = name.and_then(|name| services.iter().position(|s| s.name == name));
-        if name.is_some() && matched.is_none() {
-            self.page = Page::Services;
+    pub(super) fn has_active_filter(&self) -> bool {
+        !self.search.trim().is_empty() || self.state_filter != StateFilter::All
+    }
+
+    pub(super) fn has_view_bar(&self) -> bool {
+        self.search_editing
+            || !self.search.is_empty()
+            || self.state_filter != StateFilter::All
+            || self.sort_order != SortOrder::Name
+    }
+
+    pub(super) fn visible_indices(&self) -> Vec<usize> {
+        let query = self.search.trim();
+        let filtering = !query.is_empty() || self.state_filter != StateFilter::All;
+        if !filtering && self.sort_order == SortOrder::Name {
+            return (0..self.services.len()).collect();
         }
-        self.selected = matched.unwrap_or(self.selected.min(services.len().saturating_sub(1)));
+        let mut matched: Vec<(usize, u8)> = self
+            .services
+            .iter()
+            .enumerate()
+            .filter(|(_, service)| self.state_filter.matches(&service.state))
+            .filter_map(|(index, service)| match_service(service, query).map(|tier| (index, tier)))
+            .collect();
+        if !query.is_empty() {
+            matched.sort_by(|&(ai, at), &(bi, bt)| {
+                let a = &self.services[ai];
+                let b = &self.services[bi];
+                at.cmp(&bt)
+                    .then_with(|| match self.sort_order {
+                        SortOrder::Name => std::cmp::Ordering::Equal,
+                        SortOrder::State => state_rank(&a.state).cmp(&state_rank(&b.state)),
+                    })
+                    .then_with(|| a.name.cmp(&b.name))
+                    .then_with(|| ai.cmp(&bi))
+            });
+        } else if self.sort_order == SortOrder::State {
+            matched.sort_by(|&(ai, _), &(bi, _)| {
+                let a = &self.services[ai];
+                let b = &self.services[bi];
+                state_rank(&a.state)
+                    .cmp(&state_rank(&b.state))
+                    .then_with(|| a.name.cmp(&b.name))
+                    .then_with(|| ai.cmp(&bi))
+            });
+        }
+        matched.into_iter().map(|(index, _)| index).collect()
+    }
+
+    pub(super) fn visible_service(&self, visible_index: usize) -> Option<&ServiceInfo> {
+        let visible = self.visible_indices();
+        visible
+            .get(visible_index)
+            .and_then(|&index| self.services.get(index))
+    }
+
+    pub(super) fn selected_service(&self) -> Option<&ServiceInfo> {
+        if !matches!(self.page, Page::Services) {
+            if let Some(service) = self
+                .active_service
+                .as_deref()
+                .and_then(|name| self.services.iter().find(|s| s.name == name))
+            {
+                return Some(service);
+            }
+        }
+        self.visible_service(self.selected)
+    }
+
+    pub(super) fn clamp_list_scroll(&mut self, visible_len: usize, rows: usize) {
+        let rows = rows.max(1);
+        if visible_len == 0 {
+            self.selected = 0;
+            self.list_scroll = 0;
+            return;
+        }
+        self.selected = self.selected.min(visible_len - 1);
+        let max_scroll = visible_len.saturating_sub(rows);
+        self.list_scroll = self
+            .list_scroll
+            .min(max_scroll)
+            .min(self.selected)
+            .max(self.selected.saturating_sub(rows - 1));
+    }
+
+    fn sync_selection(&mut self, previous_name: Option<&str>, rows: usize) {
+        let visible = self.visible_indices();
+        let matched = previous_name.and_then(|name| {
+            visible
+                .iter()
+                .position(|&index| self.services[index].name == name)
+        });
+        self.selected =
+            matched.unwrap_or_else(|| self.selected.min(visible.len().saturating_sub(1)));
+        self.clamp_list_scroll(visible.len(), rows);
+    }
+
+    pub(super) fn refresh(&mut self, services: Vec<ServiceInfo>) {
+        let on_subpage = !matches!(self.page, Page::Services);
+        let current_name = if on_subpage {
+            self.active_service
+                .clone()
+                .or_else(|| self.selected_service().map(|s| s.name.clone()))
+        } else {
+            self.selected_service().map(|s| s.name.clone())
+        };
+        let exists = current_name
+            .as_deref()
+            .is_some_and(|name| services.iter().any(|s| s.name == name));
+        if current_name.is_some() && !exists {
+            self.page = Page::Services;
+            self.active_service = None;
+        }
         self.initial_loading = false;
         self.services = services;
         self.unavailable = None;
+        let visible = self.visible_indices();
+        let matched = current_name.as_deref().and_then(|name| {
+            visible
+                .iter()
+                .position(|&index| self.services[index].name == name)
+        });
+        self.selected =
+            matched.unwrap_or_else(|| self.selected.min(visible.len().saturating_sub(1)));
+        if visible.is_empty() {
+            self.list_scroll = 0;
+        } else {
+            self.list_scroll = self.list_scroll.min(self.selected);
+        }
     }
 
     pub(super) fn notice(&self, now: std::time::Instant) -> Option<&Notice> {
@@ -339,7 +632,138 @@ impl MainUi {
             .map(|(notice, _)| notice)
     }
 
+    fn move_list(&mut self, next: usize, visible_len: usize, rows: usize) {
+        if visible_len == 0 {
+            self.selected = 0;
+            self.list_scroll = 0;
+            return;
+        }
+        self.selected = next.min(visible_len - 1);
+        self.clamp_list_scroll(visible_len, rows);
+    }
+
+    fn search_prev_boundary(&self) -> usize {
+        self.search[..self.search_cursor]
+            .grapheme_indices(true)
+            .next_back()
+            .map(|(idx, _)| idx)
+            .unwrap_or(0)
+    }
+
+    fn search_next_boundary(&self) -> usize {
+        self.search[self.search_cursor..]
+            .grapheme_indices(true)
+            .nth(1)
+            .map(|(idx, _)| self.search_cursor + idx)
+            .unwrap_or(self.search.len())
+    }
+
+    fn handle_search_key(&mut self, key: KeyCode, modifiers: KeyModifiers, rows: usize) {
+        let ctrl = modifiers.contains(KeyModifiers::CONTROL);
+        let alt = modifiers.contains(KeyModifiers::ALT);
+        let visible_len = self.visible_indices().len();
+        match key {
+            KeyCode::Esc => {
+                let prev = self.selected_service().map(|s| s.name.clone());
+                self.search_editing = false;
+                self.search.clear();
+                self.search_cursor = 0;
+                self.sync_selection(prev.as_deref(), rows);
+            }
+            KeyCode::Enter => {
+                self.search_editing = false;
+            }
+            KeyCode::Up => {
+                self.move_list(self.selected.saturating_sub(1), visible_len, rows);
+            }
+            KeyCode::Down => {
+                self.move_list(self.selected.saturating_add(1), visible_len, rows);
+            }
+            KeyCode::Char('p') if ctrl => {
+                self.move_list(self.selected.saturating_sub(1), visible_len, rows);
+            }
+            KeyCode::Char('n') if ctrl => {
+                self.move_list(self.selected.saturating_add(1), visible_len, rows);
+            }
+            KeyCode::PageUp => {
+                self.move_list(self.selected.saturating_sub(rows.max(1)), visible_len, rows);
+            }
+            KeyCode::PageDown => {
+                self.move_list(self.selected.saturating_add(rows.max(1)), visible_len, rows);
+            }
+            KeyCode::Left => {
+                self.search_cursor = self.search_prev_boundary();
+            }
+            KeyCode::Right => {
+                self.search_cursor = self.search_next_boundary();
+            }
+            KeyCode::Home => {
+                self.search_cursor = 0;
+            }
+            KeyCode::End => {
+                self.search_cursor = self.search.len();
+            }
+            KeyCode::Backspace => {
+                if self.search_cursor > 0 {
+                    let prev_service = self.selected_service().map(|s| s.name.clone());
+                    let start = self.search_prev_boundary();
+                    self.search.replace_range(start..self.search_cursor, "");
+                    self.search_cursor = start;
+                    self.sync_selection(prev_service.as_deref(), rows);
+                }
+            }
+            KeyCode::Delete => {
+                if self.search_cursor < self.search.len() {
+                    let prev_service = self.selected_service().map(|s| s.name.clone());
+                    let end = self.search_next_boundary();
+                    self.search.replace_range(self.search_cursor..end, "");
+                    self.sync_selection(prev_service.as_deref(), rows);
+                }
+            }
+            KeyCode::Char('u') if ctrl => {
+                if !self.search.is_empty() {
+                    let prev_service = self.selected_service().map(|s| s.name.clone());
+                    self.search.clear();
+                    self.search_cursor = 0;
+                    self.sync_selection(prev_service.as_deref(), rows);
+                }
+            }
+            KeyCode::Char('w') if ctrl => {
+                if self.search_cursor > 0 {
+                    let prev_service = self.selected_service().map(|s| s.name.clone());
+                    let prefix = &self.search[..self.search_cursor];
+                    let trimmed = prefix.trim_end();
+                    let start = trimmed
+                        .rfind(char::is_whitespace)
+                        .map(|idx| idx + trimmed[idx..].chars().next().map_or(0, char::len_utf8))
+                        .unwrap_or(0);
+                    self.search.replace_range(start..self.search_cursor, "");
+                    self.search_cursor = start;
+                    self.sync_selection(prev_service.as_deref(), rows);
+                }
+            }
+            KeyCode::Char(c) if !ctrl && !alt && !c.is_control() => {
+                let prev_service = self.selected_service().map(|s| s.name.clone());
+                self.search.insert(self.search_cursor, c);
+                self.search_cursor += c.len_utf8();
+                self.sync_selection(prev_service.as_deref(), rows);
+            }
+            _ => {}
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn key(&mut self, key: KeyCode, pending: bool, rows: usize) -> Intent {
+        self.key_event(key, KeyModifiers::NONE, pending, rows)
+    }
+
+    pub(super) fn key_event(
+        &mut self,
+        key: KeyCode,
+        modifiers: KeyModifiers,
+        pending: bool,
+        rows: usize,
+    ) -> Intent {
         if let Some(help) = &mut self.help {
             if matches!(key, KeyCode::Esc | KeyCode::Char('q')) || is_help_key(key) {
                 self.help = None;
@@ -356,11 +780,15 @@ impl MainUi {
             }
             return Intent::None;
         }
+        if matches!(self.page, Page::Services) && self.search_editing {
+            self.handle_search_key(key, modifiers, rows);
+            return Intent::None;
+        }
         if is_help_key(key) {
             let (title, keys) = match self.page {
                 Page::Services => (
                     "Help / services",
-                    "↑↓ / j k  Select service\nenter  Open actions\nesc / q  Quit from main",
+                    "↑↓ / j k  Select service\npgup / pgdn  Move by a page\nctrl+u / ctrl+d  Move by half a page\nhome / g, end / G  First / last service\n/  Search by name, path, state:, or kind:\nf  Cycle state filter (all / running / issues / stopped)\no  Sort by name or state\nenter  Open actions\nesc  Clear filter or quit\nq  Quit from main",
                 ),
                 Page::Actions { .. } => (
                     "Help / actions",
@@ -373,11 +801,8 @@ impl MainUi {
             };
             let mut text = format!("{keys}\nctrl+c  Quit; wait for pending action");
             if matches!(self.page, Page::Actions { .. }) {
-                if let Some(service) = self.services.get(self.selected) {
-                    let kind = match service.kind {
-                        crate::protocol::ServiceKind::Enabled => "enabled",
-                        crate::protocol::ServiceKind::Run => "run",
-                    };
+                if let Some(service) = self.selected_service() {
+                    let kind = kind_name(&service.kind);
                     if service.name.width() > 24 || service.directory.width() > 40 {
                         text.push_str(&format!(
                             "\n\nService: {}\nDirectory: {}\nType: {}",
@@ -402,27 +827,98 @@ impl MainUi {
                 Intent::None
             };
         }
+        let ctrl = modifiers.contains(KeyModifiers::CONTROL);
+        let alt = modifiers.contains(KeyModifiers::ALT);
         let mut action = None;
         match &mut self.page {
-            Page::Services => match key {
-                KeyCode::Esc | KeyCode::Char('q') => return Intent::Quit,
-                KeyCode::Up | KeyCode::Char('k') => self.selected = self.selected.saturating_sub(1),
-                KeyCode::Down | KeyCode::Char('j') => {
-                    self.selected = self
-                        .selected
-                        .saturating_add(1)
-                        .min(self.services.len().saturating_sub(1))
-                }
-                KeyCode::Enter if !self.services.is_empty() => {
-                    self.page = Page::Actions {
-                        selected: 0,
-                        scroll: 0,
+            Page::Services => {
+                let visible_len = self.visible_indices().len();
+                match key {
+                    KeyCode::Esc => {
+                        if self.has_active_filter() {
+                            let prev = self.selected_service().map(|s| s.name.clone());
+                            self.search.clear();
+                            self.search_cursor = 0;
+                            self.state_filter = StateFilter::All;
+                            self.sync_selection(prev.as_deref(), rows);
+                        } else {
+                            return Intent::Quit;
+                        }
                     }
+                    KeyCode::Char('q') if !ctrl && !alt => return Intent::Quit,
+                    KeyCode::Char('/') if !ctrl && !alt && !self.services.is_empty() => {
+                        self.search_editing = true;
+                        self.search_cursor = self.search.len();
+                    }
+                    KeyCode::Char('f') if !ctrl && !alt && !self.services.is_empty() => {
+                        let prev = self.selected_service().map(|s| s.name.clone());
+                        self.state_filter = self.state_filter.next();
+                        self.sync_selection(prev.as_deref(), rows);
+                    }
+                    KeyCode::Char('o') if !ctrl && !alt && !self.services.is_empty() => {
+                        let prev = self.selected_service().map(|s| s.name.clone());
+                        self.sort_order = self.sort_order.toggle();
+                        self.sync_selection(prev.as_deref(), rows);
+                    }
+                    KeyCode::Up | KeyCode::Char('k') if !ctrl && !alt => {
+                        self.move_list(self.selected.saturating_sub(1), visible_len, rows);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') if !ctrl && !alt => {
+                        self.move_list(self.selected.saturating_add(1), visible_len, rows);
+                    }
+                    KeyCode::PageUp => {
+                        self.move_list(
+                            self.selected.saturating_sub(rows.max(1)),
+                            visible_len,
+                            rows,
+                        );
+                    }
+                    KeyCode::PageDown => {
+                        self.move_list(
+                            self.selected.saturating_add(rows.max(1)),
+                            visible_len,
+                            rows,
+                        );
+                    }
+                    KeyCode::Char('u') if ctrl => {
+                        self.move_list(
+                            self.selected.saturating_sub((rows / 2).max(1)),
+                            visible_len,
+                            rows,
+                        );
+                    }
+                    KeyCode::Char('d') if ctrl => {
+                        self.move_list(
+                            self.selected.saturating_add((rows / 2).max(1)),
+                            visible_len,
+                            rows,
+                        );
+                    }
+                    KeyCode::Home | KeyCode::Char('g') if !ctrl && !alt => {
+                        self.move_list(0, visible_len, rows);
+                    }
+                    KeyCode::End | KeyCode::Char('G') if !ctrl && !alt => {
+                        self.move_list(visible_len.saturating_sub(1), visible_len, rows);
+                    }
+                    KeyCode::Enter => {
+                        if let Some(name) = self.selected_service().map(|s| s.name.clone()) {
+                            self.active_service = Some(name);
+                            self.page = Page::Actions {
+                                selected: 0,
+                                scroll: 0,
+                            };
+                        }
+                    }
+                    _ if !ctrl && !alt => action = ServiceAction::from_key(key),
+                    _ => {}
                 }
-                _ => action = ServiceAction::from_key(key),
-            },
+            }
             Page::Actions { selected, scroll } => match key {
-                KeyCode::Esc | KeyCode::Char('q') => self.page = Page::Services,
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    let prev = self.active_service.take();
+                    self.page = Page::Services;
+                    self.sync_selection(prev.as_deref(), rows);
+                }
                 KeyCode::Up | KeyCode::Char('k') => {
                     *selected = selected.saturating_sub(1);
                     *scroll = (*scroll).min(*selected);
@@ -446,51 +942,60 @@ impl MainUi {
                         .min(*selected)
                         .max(selected.saturating_sub(rows.saturating_sub(1)));
                 }
-                _ => action = ServiceAction::from_key(key),
+                _ if !ctrl && !alt => action = ServiceAction::from_key(key),
+                _ => {}
             },
             Page::ConfirmDisable { confirm, menu } => match key {
                 KeyCode::Esc | KeyCode::Char('q') => {
-                    self.page = if let Some((selected, scroll)) = *menu {
-                        Page::Actions {
+                    if let Some((selected, scroll)) = *menu {
+                        self.page = Page::Actions {
                             selected,
                             scroll: scroll.max(selected.saturating_sub(rows.saturating_sub(1))),
-                        }
+                        };
                     } else {
-                        Page::Services
-                    };
+                        let prev = self.active_service.take();
+                        self.page = Page::Services;
+                        self.sync_selection(prev.as_deref(), rows);
+                    }
                 }
                 KeyCode::Up | KeyCode::Char('k') => *confirm = false,
                 KeyCode::Down | KeyCode::Char('j') => *confirm = true,
                 KeyCode::Enter if *confirm => {
                     if !pending && self.unavailable.is_none() {
-                        if let Some(service) = self.services.get(self.selected) {
-                            let name = service.name.clone();
+                        if let Some(name) = self.selected_service().map(|s| s.name.clone()) {
+                            self.active_service = None;
                             self.page = Page::Services;
+                            self.sync_selection(Some(&name), rows);
                             return Intent::Act(ServiceAction::Disable, name);
                         }
                     }
                 }
                 KeyCode::Enter => {
-                    self.page = if let Some((selected, scroll)) = *menu {
-                        Page::Actions {
+                    if let Some((selected, scroll)) = *menu {
+                        self.page = Page::Actions {
                             selected,
                             scroll: scroll.max(selected.saturating_sub(rows.saturating_sub(1))),
-                        }
+                        };
                     } else {
-                        Page::Services
+                        let prev = self.active_service.take();
+                        self.page = Page::Services;
+                        self.sync_selection(prev.as_deref(), rows);
                     }
                 }
                 _ => {}
             },
         }
         if !pending && self.unavailable.is_none() {
-            if let (Some(action), Some(service)) = (action, self.services.get(self.selected)) {
-                if action == ServiceAction::Edit && service.config_file.is_none() {
+            if let (Some(action), Some(service)) = (action, self.selected_service()) {
+                let name = service.name.clone();
+                let editable = service.config_file.is_some();
+                if action == ServiceAction::Edit && !editable {
                     self.message = Some(Reader::new(
                         "Edit unavailable",
                         "Run services have no editable configuration.",
                     ));
                 } else if action == ServiceAction::Disable {
+                    self.active_service = Some(name);
                     self.page = Page::ConfirmDisable {
                         confirm: false,
                         menu: match self.page {
@@ -499,7 +1004,7 @@ impl MainUi {
                         },
                     };
                 } else {
-                    return Intent::Act(action, service.name.clone());
+                    return Intent::Act(action, name);
                 }
             }
         }

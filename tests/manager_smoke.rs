@@ -2531,7 +2531,11 @@ async fn tui_menu_drives_lifecycle_and_returns_from_attach() {
         writer.write_all(keys).unwrap();
         writer.flush().unwrap();
     };
-    wait_text("enter actions");
+    wait_text("/ find   enter open");
+    send(b"/api\r");
+    wait_text("1/1 service");
+    send(b"\x1b");
+    wait_text("/ find   enter open");
     send(b"\r?");
     wait_text("Help");
     send(b"qx");

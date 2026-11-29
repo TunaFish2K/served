@@ -182,7 +182,7 @@ async fn run_loop(
             }
             continue;
         }
-        match ui.key(key.code, pending_action.is_some(), rows) {
+        match ui.key_event(key.code, key.modifiers, pending_action.is_some(), rows) {
             Intent::None => {}
             Intent::Quit => {
                 if pending_action.is_some() {
@@ -239,6 +239,7 @@ async fn run_loop(
                             .and_then(|service| service.config_file.clone());
                         if let Some(file) = file {
                             if matches!(ui.page, model::Page::Services) {
+                                ui.active_service = Some(name.clone());
                                 ui.page = model::Page::Actions {
                                     selected: 4,
                                     scroll: 0,
@@ -802,9 +803,10 @@ mod tests {
                 "api",
                 "running",
                 "enabled",
-                "enter actions",
+                "/ find",
+                "enter open",
                 "? help",
-                "esc/q quit",
+                "q quit",
             ] {
                 assert!(
                     text.contains(expected),
@@ -822,7 +824,7 @@ mod tests {
             let margin = if width < 80 { 1 } else { 2 };
             let line_y =
                 3 + view::body_rows(buffer.area, view::SERVICES, Some(ui.services.len())) as u16;
-            for x in margin..margin + (width - margin * 2).min(76) {
+            for x in margin..margin + (width - margin * 2).min(104) {
                 assert_eq!(buffer[(x, line_y)].symbol(), "─");
                 assert!(
                     buffer[(x, line_y)]
@@ -1301,7 +1303,7 @@ mod tests {
                 (
                     "main",
                     view::SERVICES,
-                    "enter actions   ? help   esc/q quit",
+                    "/ find   enter open   ? help   q quit",
                 ),
                 (
                     "actions",
@@ -1334,7 +1336,13 @@ mod tests {
                 let height = terminal.backend().buffer().area.height;
                 let rows = view::main_rows(ratatui::layout::Rect::new(0, 0, width, height), &ui);
                 let body = lines[3..3 + rows].join("\n");
-                assert!(!body.contains("/projects"));
+                if name != "main" {
+                    assert!(!body.contains("/projects"));
+                } else if width >= 80 {
+                    assert!(body.contains("/projects/api"));
+                } else if width == 40 {
+                    assert!(!body.contains("/projects"));
+                }
                 assert!(!body.contains("enabled"));
                 assert!(lines[3 + rows..].join("\n").contains("enabled"));
                 if name == "confirm" {
@@ -1509,7 +1517,15 @@ mod tests {
     #[test]
     fn services_and_actions_share_height_and_keep_a_gap_when_space_allows() {
         use model::Page;
-        for (width, height) in [(40, 10), (58, 16), (59, 16), (60, 16), (80, 24), (120, 40)] {
+        for (width, height) in [
+            (40, 10),
+            (58, 16),
+            (59, 16),
+            (60, 16),
+            (61, 16),
+            (80, 24),
+            (120, 40),
+        ] {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             let mut ui = MainUi::default();
             // Reuse the UI while the collection grows and shrinks.
@@ -1533,7 +1549,7 @@ mod tests {
                 let separator = lines.iter().position(|line| line.contains("──")).unwrap();
                 let footer = lines
                     .iter()
-                    .position(|line| line.contains("esc/q quit"))
+                    .position(|line| line.contains("q quit"))
                     .unwrap();
                 let rows = view::main_rows(terminal.backend().buffer().area, &ui);
                 if height >= 16 {
@@ -1608,7 +1624,7 @@ mod tests {
                 let lines: Vec<_> = text.lines().collect();
                 let footer_y = lines
                     .iter()
-                    .position(|line| line.contains("esc/q quit"))
+                    .position(|line| line.contains("q quit"))
                     .unwrap();
                 if height >= 24 {
                     assert_eq!(footer_y, 4 + (count.max(7) + 1).min((height - 6) as usize));
@@ -1620,7 +1636,7 @@ mod tests {
                 if width == 120 {
                     let buffer = terminal.backend().buffer();
                     assert!(
-                        (0..height).all(|y| (78..width).all(|x| buffer[(x, y)].symbol() == " "))
+                        (0..height).all(|y| (106..width).all(|x| buffer[(x, y)].symbol() == " "))
                     );
                 }
                 export_page(&terminal, &format!("services-{count}"));
@@ -2018,9 +2034,359 @@ mod tests {
                     "run"
                 };
                 assert!(text.contains(&format!("终e\u{301} · {label}")), "{text}");
-                assert!(text.contains("enter actions   ? help   esc/q quit"));
+                assert!(text.contains("/ find   enter open   ? help   q quit"));
             }
         }
+    }
+
+    fn named_service(
+        name: &str,
+        directory: &str,
+        state: ServiceState,
+        kind: ServiceKind,
+    ) -> ServiceInfo {
+        let mut service = service_info(false);
+        service.name = name.to_owned();
+        service.directory = directory.to_owned();
+        service.state = state;
+        service.kind = kind;
+        if kind == ServiceKind::Run {
+            service.config_file = None;
+        }
+        service
+    }
+
+    #[test]
+    fn search_filters_by_name_path_fuzzy_and_tokens_and_keeps_layout_steady() {
+        let mut ui = MainUi::default();
+        ui.refresh(vec![
+            named_service(
+                "caddy",
+                "/srv/caddy",
+                ServiceState::Running,
+                ServiceKind::Enabled,
+            ),
+            named_service(
+                "collins-dictionary-mcp",
+                "/srv/dictionary-mcp",
+                ServiceState::Running,
+                ServiceKind::Enabled,
+            ),
+            named_service(
+                "deepseek-harness",
+                "/srv/deepseek-harness/workspaces",
+                ServiceState::Running,
+                ServiceKind::Enabled,
+            ),
+            named_service(
+                "deepseek-harness-gateway",
+                "/srv/deepseek-harness/workspaces",
+                ServiceState::Failed,
+                ServiceKind::Enabled,
+            ),
+            named_service(
+                "infalsus-gallery-watchdog",
+                "/srv/infalsus-gallery",
+                ServiceState::Running,
+                ServiceKind::Enabled,
+            ),
+            named_service(
+                "oxford-dictionary-mcp",
+                "/srv/dictionary-mcp",
+                ServiceState::Stopped,
+                ServiceKind::Enabled,
+            ),
+            named_service(
+                "prv1-webhook",
+                "/srv/prv1-webhook",
+                ServiceState::Running,
+                ServiceKind::Run,
+            ),
+            named_service(
+                "story-search",
+                "/srv/story-search",
+                ServiceState::Restarting,
+                ServiceKind::Enabled,
+            ),
+        ]);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| draw_main(frame, &mut ui, ""))
+            .unwrap();
+        let baseline = buffer_text(&terminal);
+        let separator = baseline
+            .lines()
+            .position(|line| line.contains("──"))
+            .unwrap();
+
+        // Enter search mode; printable keys including ? and q type into the query.
+        assert_eq!(ui.key(KeyCode::Char('/'), false, 16), Intent::None);
+        assert!(ui.search_editing);
+        for c in "mcp".chars() {
+            assert_eq!(ui.key(KeyCode::Char(c), false, 16), Intent::None);
+        }
+        terminal
+            .draw(|frame| draw_main(frame, &mut ui, ""))
+            .unwrap();
+        let searching = buffer_text(&terminal);
+        assert_eq!(
+            searching.lines().position(|line| line.contains("──")),
+            Some(separator)
+        );
+        assert!(searching.contains("2/8 services"));
+        assert!(searching.contains("/ mcp"));
+        assert!(searching.contains("collins-dictionary-mcp"));
+        assert!(searching.contains("oxford-dictionary-mcp"));
+        assert!(!searching.contains("prv1-webhook"));
+        assert!(searching.contains("enter apply"));
+        // Move selection live while typing.
+        ui.key(KeyCode::Down, false, 16);
+        assert_eq!(ui.selected_service().unwrap().name, "oxford-dictionary-mcp");
+        // Commit filter with Enter, then trigger single-key action on matched service.
+        ui.key(KeyCode::Enter, false, 16);
+        assert!(!ui.search_editing);
+        assert_eq!(
+            ui.key(KeyCode::Char('r'), false, 16),
+            Intent::Act(ServiceAction::Restart, "oxford-dictionary-mcp".into())
+        );
+
+        // Esc clears filter instead of quitting; second Esc quits.
+        assert_eq!(ui.key(KeyCode::Esc, false, 16), Intent::None);
+        assert!(!ui.has_active_filter());
+        assert_eq!(ui.visible_indices().len(), 8);
+        assert_eq!(ui.key(KeyCode::Esc, false, 16), Intent::Quit);
+
+        // Fuzzy subsequence, path match, state:/kind: tokens, and empty-match state.
+        ui.key(KeyCode::Char('/'), false, 16);
+        for c in "dhg".chars() {
+            ui.key(KeyCode::Char(c), false, 16);
+        }
+        assert_eq!(
+            ui.visible_indices()
+                .into_iter()
+                .map(|i| ui.services[i].name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["deepseek-harness-gateway"]
+        );
+        ui.key_event(KeyCode::Char('u'), KeyModifiers::CONTROL, false, 16);
+        for c in "workspaces".chars() {
+            ui.key(KeyCode::Char(c), false, 16);
+        }
+        assert_eq!(ui.visible_indices().len(), 2);
+
+        ui.key_event(KeyCode::Char('u'), KeyModifiers::CONTROL, false, 16);
+        for c in "kind:run".chars() {
+            ui.key(KeyCode::Char(c), false, 16);
+        }
+        assert_eq!(ui.selected_service().unwrap().name, "prv1-webhook");
+
+        ui.key_event(KeyCode::Char('u'), KeyModifiers::CONTROL, false, 16);
+        for c in "state:issues".chars() {
+            ui.key(KeyCode::Char(c), false, 16);
+        }
+        assert_eq!(ui.visible_indices().len(), 2);
+
+        // Word delete and no-match message.
+        for c in " nomatch".chars() {
+            ui.key(KeyCode::Char(c), false, 16);
+        }
+        assert!(ui.visible_indices().is_empty());
+        ui.key(KeyCode::Enter, false, 16);
+        terminal
+            .draw(|frame| draw_main(frame, &mut ui, ""))
+            .unwrap();
+        let empty_match = buffer_text(&terminal);
+        assert!(empty_match.contains("No matching services."));
+        assert!(empty_match.contains("esc clear"));
+        assert_eq!(ui.key(KeyCode::Enter, false, 16), Intent::None);
+
+        // Resume search with / and Ctrl+W deletes last word, restoring the 2 matches.
+        ui.key(KeyCode::Char('/'), false, 16);
+        ui.key_event(KeyCode::Char('w'), KeyModifiers::CONTROL, false, 16);
+        assert_eq!(ui.visible_indices().len(), 2);
+        // Typing ? inside search mode does not open help.
+        ui.key(KeyCode::Char('?'), false, 16);
+        assert!(ui.help.is_none());
+        // Esc from editing cancels and clears query.
+        ui.key(KeyCode::Esc, false, 16);
+        assert!(!ui.search_editing);
+        assert!(ui.search.is_empty());
+        assert_eq!(ui.visible_indices().len(), 8);
+    }
+
+    #[test]
+    fn long_list_navigation_scrollbar_position_and_header_summary() {
+        let mut ui = MainUi::default();
+        let services: Vec<_> = (0..30)
+            .map(|i| {
+                let state = match i {
+                    2 => ServiceState::Failed,
+                    5 => ServiceState::Restarting,
+                    8 => ServiceState::Stopped,
+                    _ => ServiceState::Running,
+                };
+                named_service(
+                    &format!("service-{i:02}"),
+                    &format!("/srv/service-{i:02}"),
+                    state,
+                    ServiceKind::Enabled,
+                )
+            })
+            .collect();
+        ui.refresh(services);
+        let mut terminal = Terminal::new(TestBackend::new(80, 16)).unwrap();
+        let rows = view::main_rows(ratatui::layout::Rect::new(0, 0, 80, 16), &ui);
+        terminal
+            .draw(|frame| draw_main(frame, &mut ui, ""))
+            .unwrap();
+        let text = buffer_text(&terminal);
+        assert!(text.contains("served · 30 services"));
+        assert!(text.contains("1 failed"));
+        assert!(text.contains("1 restarting"));
+        assert!(text.contains("1/30"));
+        assert!(text.contains('┃'));
+        assert!(text.contains('│'));
+
+        ui.key(KeyCode::PageDown, false, rows);
+        assert_eq!(ui.selected, rows);
+        ui.key_event(KeyCode::Char('d'), KeyModifiers::CONTROL, false, rows);
+        assert_eq!(ui.selected, rows + (rows / 2).max(1));
+        ui.key_event(KeyCode::Char('u'), KeyModifiers::CONTROL, false, rows);
+        assert_eq!(ui.selected, rows);
+        ui.key(KeyCode::Char('G'), false, rows);
+        assert_eq!(ui.selected, 29);
+        terminal
+            .draw(|frame| draw_main(frame, &mut ui, ""))
+            .unwrap();
+        assert!(buffer_text(&terminal).contains("30/30"));
+        assert!(buffer_text(&terminal).contains("service-29"));
+        ui.key(KeyCode::Char('g'), false, rows);
+        assert_eq!(ui.selected, 0);
+        assert_eq!(ui.list_scroll, 0);
+    }
+
+    #[test]
+    fn state_filter_sort_order_and_subpage_stability() {
+        let mut ui = MainUi::default();
+        ui.refresh(vec![
+            named_service(
+                "alpha",
+                "/srv/alpha",
+                ServiceState::Running,
+                ServiceKind::Enabled,
+            ),
+            named_service(
+                "beta",
+                "/srv/beta",
+                ServiceState::Stopped,
+                ServiceKind::Enabled,
+            ),
+            named_service(
+                "gamma",
+                "/srv/gamma",
+                ServiceState::Failed,
+                ServiceKind::Enabled,
+            ),
+            named_service(
+                "delta",
+                "/srv/delta",
+                ServiceState::Restarting,
+                ServiceKind::Enabled,
+            ),
+        ]);
+        // Sort by state puts failed, restarting, running, stopped in order while keeping selection on alpha.
+        ui.key(KeyCode::Char('o'), false, 10);
+        assert_eq!(ui.selected_service().unwrap().name, "alpha");
+        let ordered: Vec<_> = ui
+            .visible_indices()
+            .into_iter()
+            .map(|i| ui.services[i].name.as_str())
+            .collect();
+        assert_eq!(ordered, vec!["gamma", "delta", "alpha", "beta"]);
+
+        // Cycle state filter: All -> Running -> Issues -> Stopped -> All.
+        ui.key(KeyCode::Char('f'), false, 10);
+        assert_eq!(ui.visible_indices().len(), 1);
+        assert_eq!(ui.selected_service().unwrap().name, "alpha");
+
+        ui.key(KeyCode::Char('f'), false, 10);
+        let issues: Vec<_> = ui
+            .visible_indices()
+            .into_iter()
+            .map(|i| ui.services[i].name.as_str())
+            .collect();
+        assert_eq!(issues, vec!["gamma", "delta"]);
+
+        // Open Actions on gamma while filtered to Issues; gamma recovering to Running keeps Actions open.
+        ui.key(KeyCode::Enter, false, 10);
+        assert!(matches!(ui.page, model::Page::Actions { .. }));
+        let mut recovered = ui.services.clone();
+        recovered[2].state = ServiceState::Running;
+        ui.refresh(recovered);
+        assert!(matches!(ui.page, model::Page::Actions { .. }));
+        assert_eq!(ui.selected_service().unwrap().name, "gamma");
+
+        // Returning to Services cleanly re-syncs selection to remaining visible issue (delta).
+        ui.key(KeyCode::Esc, false, 10);
+        assert!(matches!(ui.page, model::Page::Services));
+        assert_eq!(ui.selected_service().unwrap().name, "delta");
+
+        // Next filter is Stopped, then back to All.
+        ui.key(KeyCode::Char('f'), false, 10);
+        assert_eq!(ui.selected_service().unwrap().name, "beta");
+        ui.key(KeyCode::Char('f'), false, 10);
+        assert_eq!(ui.visible_indices().len(), 4);
+    }
+
+    #[test]
+    fn wide_list_shows_inline_paths_and_run_badge_while_narrow_hides_them() {
+        let mut ui = MainUi::default();
+        ui.refresh(vec![
+            named_service(
+                "infalsus-gallery-watchdog",
+                "/srv/infalsus-gallery",
+                ServiceState::Running,
+                ServiceKind::Enabled,
+            ),
+            named_service(
+                "scratch-worker",
+                "/srv/scratch",
+                ServiceState::Running,
+                ServiceKind::Run,
+            ),
+        ]);
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        terminal
+            .draw(|frame| draw_main(frame, &mut ui, ""))
+            .unwrap();
+        let wide = buffer_text(&terminal);
+        // Full 25-char name fits without truncation on wide screen.
+        assert!(wide.contains("infalsus-gallery-watchdog"));
+        assert!(wide.contains("/srv/infalsus-gallery"));
+        assert!(wide.contains("/srv/scratch · run"));
+        // Highlight ends after state text and does not cover inline path.
+        let buf = terminal.backend().buffer();
+        let path_col = wide.lines().nth(3).unwrap().find("/srv/").unwrap() as u16;
+        assert!(
+            !buf[(path_col, 3)]
+                .modifier
+                .contains(ratatui::style::Modifier::REVERSED)
+        );
+        assert!(
+            buf[(path_col, 3)]
+                .modifier
+                .contains(ratatui::style::Modifier::DIM)
+        );
+
+        // Narrow 40x10 hides inline paths in body while preserving footer detail.
+        terminal.backend_mut().resize(40, 10);
+        terminal
+            .draw(|frame| draw_main(frame, &mut ui, ""))
+            .unwrap();
+        let narrow = buffer_text(&terminal);
+        let body_line = narrow.lines().nth(3).unwrap();
+        assert!(!body_line.contains("/srv/"));
+        assert!(narrow.contains("enabled"));
     }
 
     #[test]

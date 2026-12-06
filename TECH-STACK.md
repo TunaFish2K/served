@@ -128,7 +128,8 @@ service 和 macOS LaunchDaemon，但不替代宿主进程守护程序，也不�
 - 推送匹配的 `v<semver>` tag 后，GitHub release workflow 自动运行。
 - `Makefile` 统一本机构建、测试、隔离运行、同系统跨架构编译和 Docker Linux 检查。
 - macOS 使用 Rust/Clang 构建 amd64、arm64，deployment target 分别为 10.12、11.0。
-- Linux 使用 Zig 0.16.0 和 cargo-zigbuild 0.23.0 构建 amd64、arm64，固定 glibc 2.17。
+- Linux 使用 Zig 0.16.0 和 cargo-zigbuild 0.23.0 构建 amd64、arm64：glibc 产物固定 glibc 2.17，
+  musl 产物构建为独立静态二进制（full 与 headless）。
 - CI 在 macOS 和 Linux 的 amd64、arm64 原生 runner 上运行测试，并从每种宿主架构构建同一
   系统的另一架构。
 - Linux 完整安装包包含 systemd 集成；macOS 完整安装包包含 LaunchDaemon plist 和对应
@@ -141,7 +142,8 @@ service 和 macOS LaunchDaemon，但不替代宿主进程守护程序，也不�
   Rust 不调用 `systemctl`、D-Bus 或 `launchctl`。
 - POSIX 在线脚本从 GitHub 最新稳定 Release 下载平台 full 包和 SHA-256 sidecar，校验后调用
   包内 `install.sh --yes`。它不实现 CLI 或后台自动更新。
-- V1 支持 macOS 和 Linux/glibc 的 amd64、arm64，不支持跨操作系统构建、musl 或 Windows。
+- V1 支持 macOS、Linux/glibc 与 Linux/musl（仅独立静态二进制）的 amd64、arm64；systemd 完整包与
+  在线安装脚本仅适配 Linux glibc + systemd（及 macOS launchd）。不支持跨操作系统构建或 Windows。
 
 ## 依赖策略
 

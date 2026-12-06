@@ -40,7 +40,7 @@
 | 30 | `cargo test` | crash-loop attach 与 memory history `--stdout`/`--json` 集成路径 |
 | 31 | `cargo test` | 非交互 direct attach 集成路径和 TUI prompt model tests |
 | 32 | `release CI` | macOS/Linux 双架构原生 runner 和同系统另一架构构建矩阵 |
-| 33 | `release CI` | glibc 上限、macOS deployment target 和 ad-hoc 签名检查 |
+| 33 | `release CI` | glibc 上限、musl 静态链接校验、macOS deployment target 和 ad-hoc 签名检查 |
 | 34 | `cargo test` | supervisor lifecycle CLI parser、handoff、shutdown 和 relinquish tests |
 | 35 | Linux release smoke | 两个 `served@<user>` 实例的 socket 和生命周期隔离 |
 | 36 | Linux release smoke | `scripts/install.sh` 的旧 fixed unit 迁移路径 |

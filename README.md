@@ -10,7 +10,7 @@ processes; there are no containers and nothing to build or upload.
 **Not for** host-critical services such as `sshd`, login, or networking. served runs as a normal
 user and is meant for services that can go down without locking you out of the machine.
 
-Supported platforms: Linux (glibc) and macOS, on amd64 and arm64.
+Supported platforms: Linux (glibc and static musl binaries) and macOS, on amd64 and arm64.
 
 ## Install
 
@@ -24,9 +24,10 @@ This needs `sudo`. It installs `served`, starts a per-user manager with systemd 
 On servers, or when you only script served, add `-s -- --variant headless` after `sh`. The headless
 build has every command but no interactive menu or configuration form.
 
-Using another supervisor? Download the `binary` asset from
-[Releases](https://github.com/TunaFish2K/served/releases) and have your supervisor run
-`served daemon` as your user. See [Operating served](docs/OPERATIONS.md).
+Using another supervisor or a musl Linux system? Download a standalone `served-linux-*` or static
+`served-linux-musl-*` `binary` asset from [Releases](https://github.com/TunaFish2K/served/releases)
+and have your supervisor run `served daemon` as your user (the one-command installer targets Linux
+glibc + systemd and macOS launchd only). See [Operating served](docs/OPERATIONS.md).
 
 ## Quick start
 

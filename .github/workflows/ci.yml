@@ -28,22 +28,30 @@ jobs:
             runner: ubuntu-24.04
             os: linux
             arch: amd64
+            cross_arch: arm64
             cross_target: aarch64-unknown-linux-gnu
+            cross_musl_target: aarch64-unknown-linux-musl
+            toolchain_targets: aarch64-unknown-linux-gnu,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
           - name: Linux arm64
             runner: ubuntu-24.04-arm
             os: linux
             arch: arm64
+            cross_arch: amd64
             cross_target: x86_64-unknown-linux-gnu
+            cross_musl_target: x86_64-unknown-linux-musl
+            toolchain_targets: x86_64-unknown-linux-gnu,aarch64-unknown-linux-musl,x86_64-unknown-linux-musl
           - name: macOS amd64
             runner: macos-15-intel
             os: macos
             arch: amd64
             cross_target: aarch64-apple-darwin
+            toolchain_targets: aarch64-apple-darwin
           - name: macOS arm64
             runner: macos-15
             os: macos
             arch: arm64
             cross_target: x86_64-apple-darwin
+            toolchain_targets: x86_64-apple-darwin
     runs-on: ${{ matrix.runner }}
 
     steps:
@@ -54,7 +62,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy,rustfmt
-          targets: ${{ matrix.cross_target }}
+          targets: ${{ matrix.toolchain_targets }}
 
       - name: Cache Cargo
         uses: actions/cache@v5
@@ -114,7 +122,14 @@ jobs:
 
       - name: Inspect cross-built binary
         shell: bash
-        run: file "target/${{ matrix.cross_target }}/release/served"
+        run: |
+          file "target/${{ matrix.cross_target }}/release/served"
+          if [[ "${{ matrix.os }}" == "linux" ]]; then
+            scripts/verify-release-binary.sh linux "${{ matrix.cross_arch }}" "target/${{ matrix.cross_target }}/release/served"
+            file "target/${{ matrix.cross_musl_target }}/release/served"
+            scripts/verify-release-binary.sh linux-musl "${{ matrix.cross_arch }}" "target/${{ matrix.cross_musl_target }}/release/served"
+            scripts/verify-release-binary.sh linux-musl "${{ matrix.cross_arch }}" "target/headless/${{ matrix.cross_musl_target }}/release/served"
+          fi
 
       - name: Test Linux variant upgrades and rollback
         if: matrix.os == 'linux'
@@ -122,6 +137,11 @@ jobs:
         run: |
           scripts/package-release.sh "${{ matrix.arch }}"
           version="$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "served") | .version')"
+          "dist/served-linux-musl-${{ matrix.arch }}-v${version}-binary" version --output json
+          "dist/served-linux-musl-${{ matrix.arch }}-v${version}-headless-binary" version --output json
+          shopt -s nullglob
+          musl_archives=("dist/served-linux-musl-"*-full.tar.gz)
+          [[ "${#musl_archives[@]}" -eq 0 ]]
           python3 tests/linux_variant_install.py \
             "dist/served-linux-${{ matrix.arch }}-v${version}-full.tar.gz" \
             "dist/served-linux-${{ matrix.arch }}-v${version}-headless-full.tar.gz"

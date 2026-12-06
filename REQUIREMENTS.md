@@ -394,8 +394,8 @@ attach-unavailable 响应。交互式 CLI attach 会警告，并在当前记录�
 
 ## 统一在线安装生命周期
 
-- 在线脚本只支持 Linux systemd 与 macOS launchd 的 amd64、arm64 主机。其他 Linux
-  supervisor 继续使用 binary 资产手动安装。
+- 在线脚本只支持 Linux（glibc + systemd）与 macOS launchd 的 amd64、arm64 主机。非 systemd
+  或 musl Linux 主机使用 Release 中的独立 binary 资产手动安装。
 - 脚本通过 GitHub 最新稳定 Release 选择 full 包，在临时目录下载 archive 和对应 SHA-256
   sidecar。checksum 失败时不得执行包内安装器或修改系统文件。
 - 校验成功后，脚本以显式 `--yes` 调用包内安装器。相同文件重复安装是无操作；新版本沿用
@@ -404,8 +404,9 @@ attach-unavailable 响应。交互式 CLI attach 会警告，并在当前记录�
 
 ## 发行包边界
 
-- GitHub Release 提供 Linux/macOS 平台二进制、systemd/LaunchDaemon 完整包和确定性的
-  source archive；每个产物都有 SHA-256 sidecar。
+- GitHub Release 提供 Linux（glibc 与静态 musl）/macOS 平台独立二进制、Linux glibc systemd 与
+  macOS LaunchDaemon 完整包和确定性的 source archive；每个产物都有 SHA-256 sidecar。Linux musl
+  仅提供独立二进制（full 与 headless），不提供 systemd 完整包或一键安装脚本。
 - 仓库不维护发行版包管理器的元数据、模块或兼容性承诺。外部打包可以使用平台二进制或
   source archive，但不属于本项目的发行 gate。
 - 当前不提供 runit、s6 或 supervisord 安装包；这些 init 可以直接托管前台
@@ -481,8 +482,9 @@ attach-unavailable 响应。交互式 CLI attach 会警告，并在当前记录�
 31. 关闭崩溃日志编辑器后，attach 仍然失败，且不会自动重试服务连接；非交互式 CLI attach
     永远不会等待输入。
 32. macOS 和 Linux amd64、arm64 原生测试通过；每种宿主架构都能构建同一系统的另一架构。
-33. Linux amd64、arm64 发行二进制最高依赖 GLIBC 2.17；macOS amd64、arm64 分别声明
-    10.12 和 11.0 deployment target，并通过 ad-hoc 签名校验。
+33. Linux glibc amd64、arm64 发行二进制最高依赖 GLIBC 2.17；Linux musl amd64、arm64 发行二进制
+    为静态链接（无 ELF INTERP 或动态库依赖）；macOS amd64、arm64 分别声明 10.12 和 11.0
+    deployment target，并通过 ad-hoc 签名校验。
 34. `served daemon` 可由非 systemd 守护程序前台托管；`served shutdown` 优雅停止所有
     runner，`served daemon --handoff` 替换 manager 并保留服务 PID。
 35. 两个 systemd 用户实例同时运行时，各自 socket 归对应用户所有；停止一个实例不会影响

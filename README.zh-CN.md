@@ -9,7 +9,7 @@ served 让你自己的项目在后台长期运行，例如机器人、Webhook、
 **不适用于** `sshd`、登录、网络等主机关键服务。served 以普通用户运行，适合那些停掉也不会让你
 失去主机访问能力的服务。
 
-支持平台：Linux（glibc）和 macOS，amd64 与 arm64。
+支持平台：Linux（glibc 与 musl 静态二进制）和 macOS，amd64 与 arm64。
 
 ## 安装
 
@@ -23,8 +23,9 @@ curl -fsSL https://raw.githubusercontent.com/TunaFish2K/served/main/scripts/inst
 在服务器上或只通过脚本使用时，在 `sh` 后加 `-s -- --variant headless`。无头版保留全部命令，
 但没有交互菜单和配置表单。
 
-使用其他 supervisor？从 [Releases](https://github.com/TunaFish2K/served/releases) 下载 `binary`
-资产，让 supervisor 以你的用户身份运行 `served daemon`。详见
+使用其他 supervisor 或 musl Linux？从 [Releases](https://github.com/TunaFish2K/served/releases)
+下载独立的 `served-linux-*` 或静态 `served-linux-musl-*` `binary` 资产，让 supervisor 以你的用户身份
+运行 `served daemon`（一键安装脚本仅适配 Linux glibc + systemd 与 macOS launchd）。详见
 [Operating served](docs/OPERATIONS.md)。
 
 ## 快速开始

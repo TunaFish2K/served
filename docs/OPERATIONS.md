@@ -97,6 +97,11 @@ verifies the checksum, and then runs the packaged installer. The Linux package c
 `served@.service`, `install.sh`, `uninstall.sh`, manuals, the AI skill, the READMEs, and the license.
 The macOS package ships `served.plist` instead of the systemd template.
 
+On Linux, GitHub Releases also publish standalone static musl binaries
+(`served-linux-musl-<arch>-v<version>-binary` and `-headless-binary` with `.sha256` sidecars) for
+musl or non-systemd environments. The one-command installer and systemd full archives target Linux
+glibc + systemd (and macOS launchd) only.
+
 ## Supervision model
 
 - The manager runs as a normal user. Only that user can read and write its socket.

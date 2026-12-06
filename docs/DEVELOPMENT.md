@@ -47,19 +47,23 @@ The READMEs are for users. Put host integration and runtime details in
 ## Releases
 
 Push a `v<semver>` tag that matches the version in `Cargo.toml`. The workflow builds and tests macOS
-and Linux binaries for amd64 and arm64, then creates a GitHub Release. Linux binaries require glibc
-2.17 or later. macOS amd64 targets 10.12 or later, and arm64 targets 11.0 or later. There are no
-musl or Windows builds. macOS binaries are ad-hoc signed and not notarized.
+and Linux binaries for amd64 and arm64, then creates a GitHub Release. Linux glibc binaries require
+glibc 2.17 or later; Linux musl releases publish standalone static binaries (`full` and `headless`,
+without a systemd archive or one-command installer). macOS amd64 targets 10.12 or later, and arm64
+targets 11.0 or later. There are no Windows builds. macOS binaries are ad-hoc signed and not
+notarized.
 
 Assets for tag `vX.Y.Z`, each with a `.sha256` sidecar:
 
 ```text
-served-{os}-{arch}-vX.Y.Z-binary               # executable only
-served-{os}-{arch}-vX.Y.Z-full.tar.gz          # + systemd or launchd integration, manuals, skill
+served-{os}-{arch}-vX.Y.Z-binary                 # executable only
+served-{os}-{arch}-vX.Y.Z-full.tar.gz            # + systemd or launchd integration, manuals, skill
 served-{os}-{arch}-vX.Y.Z-headless-binary
 served-{os}-{arch}-vX.Y.Z-headless-full.tar.gz
-served-vX.Y.Z-source.tar.gz                    # deterministic buildable source
-served-vX.Y.Z-skill.tar.gz                     # standalone AI skill
+served-linux-musl-{arch}-vX.Y.Z-binary           # static musl executable only
+served-linux-musl-{arch}-vX.Y.Z-headless-binary  # static musl headless executable only
+served-vX.Y.Z-source.tar.gz                      # deterministic buildable source
+served-vX.Y.Z-skill.tar.gz                       # standalone AI skill
 ```
 
 `{os}` is `linux` or `macos`; `{arch}` is `amd64` or `arm64`.

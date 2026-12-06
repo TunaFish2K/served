@@ -50,6 +50,18 @@ package_linux() {
     checksum "$dist/$full_asset"
 }
 
+package_linux_musl() {
+    local version="$1"
+    local arch="$2"
+    local target="$3"
+    local binary_asset="served-linux-musl-${arch}-v${version}${variant_suffix}-binary"
+
+    "$project_dir/scripts/verify-release-binary.sh" \
+        linux-musl "$arch" "$build_root/$target/release/served"
+    install -m 755 "$build_root/$target/release/served" "$dist/$binary_asset"
+    checksum "$dist/$binary_asset"
+}
+
 package_macos() {
     local version="$1"
     local arch="$2"
@@ -108,9 +120,11 @@ for variant in "${variants[@]}"; do
         Linux)
             if [[ "$requested_arch" == "all" || "$requested_arch" == "amd64" ]]; then
                 package_linux "$version" amd64 x86_64-unknown-linux-gnu
+                package_linux_musl "$version" amd64 x86_64-unknown-linux-musl
             fi
             if [[ "$requested_arch" == "all" || "$requested_arch" == "arm64" ]]; then
                 package_linux "$version" arm64 aarch64-unknown-linux-gnu
+                package_linux_musl "$version" arm64 aarch64-unknown-linux-musl
             fi
             ;;
         Darwin)

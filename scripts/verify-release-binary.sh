@@ -13,11 +13,11 @@ fail() {
 [[ -f "$binary" ]] || fail "release binary does not exist: $binary"
 
 case "$os/$arch" in
-    linux/amd64) file "$binary" | grep -Eq 'ELF 64-bit.*(x86-64|x86_64)' ;;
-    linux/arm64) file "$binary" | grep -Eq 'ELF 64-bit.*(aarch64|ARM aarch64)' ;;
+    linux/amd64|linux-musl/amd64) file "$binary" | grep -Eq 'ELF 64-bit.*(x86-64|x86_64)' ;;
+    linux/arm64|linux-musl/arm64) file "$binary" | grep -Eq 'ELF 64-bit.*(aarch64|ARM aarch64)' ;;
     macos/amd64) file "$binary" | grep -Eq 'Mach-O 64-bit.*x86_64' ;;
     macos/arm64) file "$binary" | grep -Eq 'Mach-O 64-bit.*arm64' ;;
-    *) fail "usage: scripts/verify-release-binary.sh macos|linux amd64|arm64 PATH" ;;
+    *) fail "usage: scripts/verify-release-binary.sh macos|linux|linux-musl amd64|arm64 PATH" ;;
 esac
 
 if [[ "$os" == "macos" ]]; then
@@ -34,6 +34,18 @@ if [[ "$os" == "macos" ]]; then
     fi
     [[ "$minimum" == "$expected" ]] ||
         fail "$binary has macOS deployment target ${minimum:-unknown}, expected $expected"
+    exit 0
+fi
+
+if [[ "$os" == "linux-musl" ]]; then
+    if readelf -lW "$binary" | grep -Eq '^[[:space:]]*INTERP[[:space:]]'; then
+        fail "$binary has an ELF program interpreter; expected a static musl binary"
+    fi
+    if readelf -dW "$binary" 2>/dev/null | grep -q '(NEEDED)'; then
+        fail "$binary links dynamic shared libraries; expected a static musl binary"
+    fi
+    file "$binary" | grep -Eq 'static(ally|-pie) linked' ||
+        fail "$binary does not report static linking"
     exit 0
 fi
 

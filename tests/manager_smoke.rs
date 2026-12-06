@@ -500,6 +500,7 @@ async fn manager_crash_preserves_a_temporary_service_for_adoption() {
                 argv: vec!["sleep".to_owned(), "60".to_owned()],
                 tty: false,
                 sync_rows_cols: true,
+                no_new_privileges: true,
                 restart: "never".to_owned(),
                 persist_logs: false,
                 log_max_bytes: 1024,
@@ -2932,5 +2933,61 @@ async fn failed_run_creation_rolls_back_registration_without_launching() {
     h.ok(&["run", "--name", "blocked", "--", "sleep", "60"]);
     wait_for_state(&h.paths, "blocked", ServiceState::Running).await;
     h.ok(&["disable", "blocked"]);
+    h.shutdown().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn no_new_privileges_defaults_true_and_allows_per_service_opt_out() {
+    let mut h = LifecycleHarness::new().await;
+    for tty in [false, true] {
+        let name = if tty { "nnp-pty" } else { "nnp-pipe" };
+        let config_path = h.directory.join(format!("{name}.json5"));
+        fs::write(
+            &config_path,
+            format!(
+                "{{name:{name:?},command:\"grep ^NoNewPrivs: /proc/self/status; exec sleep 60\",tty:{tty}}}"
+            ),
+        )
+        .unwrap();
+        h.ok(&["enable", "-f", config_path.to_str().unwrap()]);
+        wait_for_output_tail(&h.paths, name, "NoNewPrivs:\t1").await;
+
+        fs::write(
+            &config_path,
+            format!(
+                "{{name:{name:?},command:\"grep ^NoNewPrivs: /proc/self/status; exec sleep 60\",tty:{tty},noNewPrivileges:false}}"
+            ),
+        )
+        .unwrap();
+        h.ok(&["restart", name]);
+        wait_for_output_tail(&h.paths, name, "NoNewPrivs:\t0").await;
+        h.ok(&["disable", name]);
+    }
+
+    h.ok(&[
+        "run",
+        "--name",
+        "run-default",
+        "--no-tty",
+        "--",
+        "sh",
+        "-c",
+        "grep ^NoNewPrivs: /proc/self/status; exec sleep 60",
+    ]);
+    wait_for_output_tail(&h.paths, "run-default", "NoNewPrivs:\t1").await;
+
+    h.ok(&[
+        "run",
+        "--name",
+        "run-allow",
+        "--no-tty",
+        "--allow-new-privileges",
+        "--",
+        "sh",
+        "-c",
+        "grep ^NoNewPrivs: /proc/self/status; exec sleep 60",
+    ]);
+    wait_for_output_tail(&h.paths, "run-allow", "NoNewPrivs:\t0").await;
     h.shutdown().await;
 }

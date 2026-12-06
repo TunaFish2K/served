@@ -16,7 +16,7 @@ producer | served attach api --stream
 ## JSON 文档版本 2
 
 版本 2 将服务类型 `temporary` 替换为 `run`，表示默认跨主机重启恢复的命令定义服务。
-manager 协议为 v10，客户端与 manager 需同步升级；runner 协议仍为 v1。
+manager 协议为 v11，客户端与 manager 需同步升级；runner 协议仍为 v1。
 
 全局参数 `--output text|json` 可放在子命令前后，默认 text。
 程序参数分隔符 `--` 之后的参数属于子进程，不再由 served 解析。
@@ -84,4 +84,4 @@ EOF、断管及退出行为属于 CLI 合约，不改变 manager/runner 的内�
 显式 `--editor`、无头版外部编辑器、`--path` 和非交互/JSON 约束保持不变。
 表单保存不启用服务；实际写入修改后，对正在运行的对应服务询问是否重启，默认 Not now。外部编辑器、无头版和非交互调用不增加询问。新建模板默认 on-failure 并开启日志持久化；已有文件省略字段的默认值及 served run 默认值不变。
 
-仅 handoff/relinquish 在握手阶段兼容旧 manager v9，确保升级时保留 runner；普通服务操作不降级。
+仅 handoff/relinquish 在握手阶段兼容旧 manager v9/v10，确保升级时保留 runner；普通服务操作不降级。

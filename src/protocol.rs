@@ -8,7 +8,11 @@ pub use crate::ipc::{
     Frame, HandoffStream, MAX_FRAME_LENGTH, framed, into_handoff, receive_json, send_json,
 };
 
-pub const PROTOCOL_VERSION: u32 = 10;
+pub const PROTOCOL_VERSION: u32 = 11;
+
+fn default_no_new_privileges() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -25,6 +29,8 @@ pub struct RunSpec {
     pub tty: bool,
     #[serde(rename = "syncRowsCols")]
     pub sync_rows_cols: bool,
+    #[serde(rename = "noNewPrivileges", default = "default_no_new_privileges")]
+    pub no_new_privileges: bool,
     pub restart: String,
     pub persist_logs: bool,
     pub log_max_bytes: u64,
@@ -199,7 +205,7 @@ pub async fn request(socket_path: &std::path::Path, request: Request) -> Result<
     Ok(response)
 }
 
-/// Only manager transfer requests retain their v9 meaning. Never downgrade Run or List.
+/// Only manager transfer requests retain their v9/v10 meaning. Never downgrade Run or List.
 pub(crate) async fn transfer_request(
     socket_path: &std::path::Path,
     request: Request,
@@ -212,9 +218,12 @@ pub(crate) async fn transfer_request(
     }
     let mut frame = match connect(socket_path).await {
         Ok(frame) => frame,
-        Err(current_error) => connect_version(socket_path, 9)
-            .await
-            .with_context(|| format!("manager transfer negotiation failed: {current_error}"))?,
+        Err(current_error) => match connect_version(socket_path, 10).await {
+            Ok(frame) => frame,
+            Err(_) => connect_version(socket_path, 9)
+                .await
+                .with_context(|| format!("manager transfer negotiation failed: {current_error}"))?,
+        },
     };
     // Retry only the handshake; a transfer request is sent at most once.
     send_json(&mut frame, &request).await?;
@@ -250,7 +259,7 @@ mod tests {
             let listener = tokio::net::UnixListener::bind(&path).unwrap();
             let expected = serde_json::to_value(&transfer).unwrap();
             let server = tokio::spawn(async move {
-                for requested in [PROTOCOL_VERSION, 9, PROTOCOL_VERSION] {
+                for requested in [PROTOCOL_VERSION, 10, 9, PROTOCOL_VERSION] {
                     let (stream, _) = listener.accept().await.unwrap();
                     let mut frame = framed(stream);
                     assert!(
@@ -443,6 +452,7 @@ mod tests {
                     ],
                     tty: false,
                     sync_rows_cols: true,
+                    no_new_privileges: false,
                     restart: "never".to_owned(),
                     persist_logs: false,
                     log_max_bytes: 1024,
@@ -459,6 +469,7 @@ mod tests {
                         "argv": ["printf", "%s", "hello world"],
                         "tty": false,
                         "syncRowsCols": true,
+                        "noNewPrivileges": false,
                         "restart": "never",
                         "persist_logs": false,
                         "log_max_bytes": 1024,

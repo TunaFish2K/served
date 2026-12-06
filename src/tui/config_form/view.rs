@@ -6,7 +6,7 @@ use super::super::{
 };
 use super::{
     input::{Buffer, cells, visible_grapheme},
-    model::{Confirm, Editing, Form, LABELS, TABS},
+    model::{Confirm, Editing, Form, LABELS, TABS, tab_fields},
 };
 use ratatui::{
     Frame,
@@ -361,20 +361,20 @@ pub(super) fn draw(frame: &mut Frame<'_>, form: &mut Form) {
         } else {
             1
         };
+        let fields = tab_fields(form.tab);
         let visible = (body.height as usize / step).max(1);
         let start = (form.selected.min(form.count() - 1) + 1).saturating_sub(visible);
-        for i in start..3 {
+        for (i, &field) in fields.iter().enumerate().skip(start) {
             let y = body.y + ((i - start) * step) as u16;
             if y >= body.bottom() {
                 break;
             }
-            let field = form.tab * 3 + i;
             let disabled = form.disabled(field);
             let raw = form.value(field);
             let value = match field {
                 2 if raw.is_empty() => "(config directory)".into(),
                 3 => format!("< {raw} >"),
-                4..=6 => {
+                4..=7 => {
                     if raw == "true" {
                         "[ on ]".into()
                     } else {
@@ -387,7 +387,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, form: &mut Form) {
                 dim()
             } else if i == form.selected {
                 selected()
-            } else if matches!(field, 4..=6) && raw == "true" {
+            } else if matches!(field, 4..=7) && raw == "true" {
                 color(Color::Green)
             } else if field == 3 {
                 color(Color::Cyan)
@@ -885,7 +885,7 @@ mod tests {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             for tab in 0..4 {
                 form.tab = tab;
-                for selected in 0..3 {
+                for selected in 0..form.count() {
                     form.selected = selected;
                     terminal.draw(|frame| draw(frame, &mut form)).unwrap();
                     let buffer = terminal.backend().buffer();
@@ -901,7 +901,7 @@ mod tests {
                         assert!(plain.contains(if tab == 3 {
                             ["API_BASE", "LANG", "PORT"][selected]
                         } else {
-                            LABELS[tab * 3 + selected]
+                            LABELS[tab_fields(tab)[selected]]
                         }));
                     }
                     if width == 80 && selected == 0 {

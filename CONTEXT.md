@@ -54,7 +54,7 @@
 - run 定义保存在 `$HOME/.config/served/run/<name>.json`，包含原命令、目录、选项及完整环境快照。
   目录和文件权限为 `0700`/`0600`。缺失目录或启动失败保留记录，可在修复后重新启动 manager。
 - 旧临时记录仅在 runner 存活且定义匹配时迁移；迁移不重启进程，写入失败保留旧记录并重试。
-- manager 协议 v10，JSON schema v2，服务类型为 enabled/run；runner 协议仍为 v1。
+- manager 协议 v11，JSON schema v2，服务类型为 enabled/run；runner 协议仍为 v1。
 
 - ADR 0015 定义 start/stop：stop 保留注册、runner 和历史，取消自动重启；start 只启动
   已受管的停止服务，运行、启动或退避中为无操作，不读取配置。已启用服务真正 start 前
@@ -135,8 +135,8 @@
 - 尺寸控制使用单独的长连接 framed manager connection、opaque attach token 和版本化
   协议。客户端立即发送初始终端尺寸，随后轮询变化；控制连接失败后使用退避重连。detach
   后保留最后的 PTY 尺寸；新建 PTY 使用默认尺寸。
-- system service 模板以实例用户身份运行，拒绝 root，不覆盖该用户的主组，并使用其规范
-  home 作为登录环境和工作目录。system manager 的 home 展开不属于服务路径约定。
+- system service 模板以实例用户身份运行，拒绝 root，不覆盖该用户的主组，设置 `NoNewPrivileges=no`，并使用其规范
+  home 作为登录环境和工作目录。每个服务默认在 Linux 下启用 `noNewPrivileges: true`（可通过配置或 `served run --allow-new-privileges` 关闭）。system manager 的 home 展开不属于服务路径约定。
 - `/usr/local/bin/served` 和 `served@.service` 是共享文件；每个实例的 socket、registry、
   runner 和服务仍按固定 HOME 路径隔离。共享升级会 handoff 所有活动实例。
 - macOS LaunchDaemon 使用 `io.github.tunafish2k.served.<uid>` 标识、安装用户的规范 HOME

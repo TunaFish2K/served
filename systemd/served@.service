@@ -17,7 +17,7 @@ RestartPreventExitStatus=75
 SuccessExitStatus=75
 KillMode=process
 TimeoutStopSec=30s
-NoNewPrivileges=yes
+NoNewPrivileges=no
 
 [Install]
 WantedBy=multi-user.target

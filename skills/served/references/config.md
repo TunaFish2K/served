@@ -61,6 +61,19 @@ The field defaults below apply when a configuration omits those fields.
 > Follow the active attach client's terminal dimensions for PTY services.
 > Ignored for pipe services.
 
+**noNewPrivileges**
+
+> Boolean, default true.
+> On Linux, apply
+> `PR_SET_NO_NEW_PRIVS`
+> when starting the service shell, blocking setuid/setgid binaries such as
+> sudo(8)
+> or
+> fusermount(1)
+> and file capabilities.
+> Set to false for services that require privilege transitions or capabilities.
+> Has no effect on macOS.
+
 **restart**
 
 > One of never (default), on-failure, or always.
@@ -165,6 +178,7 @@ The manager validates the new definition before stopping the old process.
 	  cwd: "/srv/api",
 	  tty: false,
 	  syncRowsCols: true,
+	  noNewPrivileges: true,
 	  restart: "on-failure",
 	  persist_logs: true,
 	  log_max_bytes: 10485760,
@@ -175,7 +189,7 @@ The manager validates the new definition before stopping the old process.
 # COMPATIBILITY
 
 Independent configuration paths and working directories require served 0.9.0 or later.
-Client and manager must agree on the manager protocol version (v10 for persistent run services).
+Client and manager must agree on the manager protocol version (v11 for per-service noNewPrivileges).
 Runner protocol v1 remains compatible with existing runners.
 Use the official installation upgrade path when updating an installed manager.
 

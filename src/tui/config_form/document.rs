@@ -72,6 +72,7 @@ impl Document {
             "cwd",
             "tty",
             "syncRowsCols",
+            "noNewPrivileges",
             "restart",
             "persist_logs",
             "log_max_bytes",

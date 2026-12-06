@@ -73,6 +73,14 @@ enum Command {
         #[arg(long)]
         socket: std::path::PathBuf,
     },
+    /// Internal helper to apply process-level restrictions before execing a service shell.
+    #[command(hide = true)]
+    Exec {
+        #[arg(long)]
+        no_new_privileges: bool,
+        #[arg(last = true, required = true, num_args = 1..)]
+        argv: Vec<String>,
+    },
     /// Edit service settings in a form (full builds) or an external editor.
     Edit {
         /// Configuration path; defaults to .served.json5 or legacy .served.json.
@@ -106,6 +114,9 @@ enum Command {
         /// Keep the initial PTY size instead of following an attach client.
         #[arg(long)]
         no_sync_rows_cols: bool,
+        /// Allow privilege escalation via setuid/setgid or file capabilities on Linux.
+        #[arg(long)]
+        allow_new_privileges: bool,
         /// Restart policy after the process exits.
         #[arg(long, default_value = "never", value_parser = ["never", "on-failure", "always"])]
         restart: String,
@@ -238,7 +249,7 @@ fn validate(cli: &Cli) -> std::result::Result<(), &'static str> {
     }
     if json {
         match &cli.command {
-            None | Some(Command::Attach { .. } | Command::Runner { .. }) => {
+            None | Some(Command::Attach { .. } | Command::Runner { .. } | Command::Exec { .. }) => {
                 return Err("--output json requires a one-shot command; attach uses raw bytes");
             }
             Some(Command::Daemon {
@@ -335,6 +346,10 @@ async fn execute(command: Option<Command>, json_output: bool) -> Result<Value> {
             let directory = std::env::current_dir().context("read current directory")?;
             return edit_config(&directory, file.as_deref(), editor, path, json_output).await;
         }
+        Some(Command::Exec {
+            no_new_privileges,
+            argv,
+        }) => return run_exec(no_new_privileges, argv),
         _ => {}
     }
     let paths = ServedPaths::from_environment().context("served requires HOME")?;
@@ -356,6 +371,7 @@ async fn execute(command: Option<Command>, json_output: bool) -> Result<Value> {
         }
         Some(Command::Shutdown) => manager::request_shutdown(paths).await?,
         Some(Command::Runner { name, socket }) => runner::run(name, socket).await?,
+        Some(Command::Exec { .. }) => unreachable!("exec handled before loading paths"),
         Some(Command::Enable { file, workdir }) => {
             let current = std::env::current_dir().context("read current directory")?;
             let workdir = workdir.map(|path| current.join(path));
@@ -375,6 +391,7 @@ async fn execute(command: Option<Command>, json_output: bool) -> Result<Value> {
             name,
             no_tty,
             no_sync_rows_cols,
+            allow_new_privileges,
             restart,
             persist_logs,
             log_max_bytes,
@@ -395,6 +412,7 @@ async fn execute(command: Option<Command>, json_output: bool) -> Result<Value> {
                 argv,
                 tty: !no_tty,
                 sync_rows_cols: !no_sync_rows_cols,
+                no_new_privileges: !allow_new_privileges,
                 restart,
                 persist_logs,
                 log_max_bytes,
@@ -477,6 +495,21 @@ async fn execute(command: Option<Command>, json_output: bool) -> Result<Value> {
         None | Some(Command::Edit { .. } | Command::Version) => unreachable!("handled above"),
     }
     Ok(json!({}))
+}
+
+fn run_exec(no_new_privileges: bool, argv: Vec<String>) -> Result<Value> {
+    #[cfg(target_os = "linux")]
+    if no_new_privileges {
+        nix::sys::prctl::set_no_new_privs().context("enable no_new_privs")?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = no_new_privileges;
+    let Some((program, args)) = argv.split_first() else {
+        bail!("exec requires a program");
+    };
+    let error =
+        std::os::unix::process::CommandExt::exec(std::process::Command::new(program).args(args));
+    Err(anyhow::Error::new(error).context(format!("execute {program}")))
 }
 
 async fn print_list(paths: &ServedPaths, json_output: bool) -> Result<Value> {
@@ -885,6 +918,7 @@ mod tests {
             "worker",
             "--no-tty",
             "--no-sync-rows-cols",
+            "--allow-new-privileges",
             "--restart",
             "on-failure",
             "--persist-logs",
@@ -908,6 +942,7 @@ mod tests {
                 name: Some(name),
                 no_tty: true,
                 no_sync_rows_cols: true,
+                allow_new_privileges: true,
                 restart,
                 persist_logs: true,
                 log_max_bytes: 1024,
@@ -925,6 +960,24 @@ mod tests {
         assert!(
             Cli::try_parse_from(["served", "run", "--restart", "sometimes", "--", "true"]).is_err()
         );
+
+        let exec = Cli::try_parse_from([
+            "served",
+            "exec",
+            "--no-new-privileges",
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo -n ok",
+        ])
+        .expect("parse internal exec");
+        assert!(matches!(
+            exec.command,
+            Some(Command::Exec {
+                no_new_privileges: true,
+                argv,
+            }) if argv == ["/bin/sh", "-c", "echo -n ok"]
+        ));
     }
 
     #[test]

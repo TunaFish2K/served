@@ -41,6 +41,8 @@ struct WireServiceConfig {
     tty: bool,
     #[serde(rename = "syncRowsCols", default = "default_sync_rows_cols")]
     sync_rows_cols: bool,
+    #[serde(rename = "noNewPrivileges", default = "default_no_new_privileges")]
+    no_new_privileges: bool,
     #[serde(default)]
     restart: RestartPolicy,
     #[serde(default)]
@@ -57,6 +59,10 @@ fn default_sync_rows_cols() -> bool {
     true
 }
 
+fn default_no_new_privileges() -> bool {
+    true
+}
+
 impl From<&ServiceConfig> for WireServiceConfig {
     fn from(config: &ServiceConfig) -> Self {
         Self {
@@ -64,6 +70,7 @@ impl From<&ServiceConfig> for WireServiceConfig {
             command: config.command.clone(),
             tty: config.tty,
             sync_rows_cols: config.sync_rows_cols,
+            no_new_privileges: config.no_new_privileges,
             restart: config.restart,
             persist_logs: config.persist_logs,
             env: config.env.clone(),
@@ -79,6 +86,7 @@ impl From<WireServiceConfig> for ServiceConfig {
             command: config.command,
             tty: config.tty,
             sync_rows_cols: config.sync_rows_cols,
+            no_new_privileges: config.no_new_privileges,
             restart: config.restart,
             persist_logs: config.persist_logs,
             log_max_bytes: DEFAULT_LOG_MAX_BYTES,
@@ -332,6 +340,7 @@ mod tests {
                 command: "echo ok".to_owned(),
                 tty: false,
                 sync_rows_cols: true,
+                no_new_privileges: false,
                 restart: RestartPolicy::Always,
                 persist_logs: true,
                 log_max_bytes: 128,
@@ -369,6 +378,7 @@ mod tests {
         let parsed: LaunchSpec = serde_json::from_value(value).expect("deserialize old spec");
         assert_eq!(parsed.config.log_max_bytes, DEFAULT_LOG_MAX_BYTES);
         assert_eq!(parsed.config.log_max_files, DEFAULT_LOG_MAX_FILES);
+        assert!(parsed.config.no_new_privileges);
     }
 
     #[test]

@@ -102,6 +102,17 @@ unit_enabled() {
     esac
 }
 
+instance_has_no_new_privs() {
+    local unit="$1"
+    local main_pid
+    local nnp
+
+    main_pid="$(systemctl_root show -p MainPID --value "$unit" 2>/dev/null || true)"
+    [[ "$main_pid" =~ ^[1-9][0-9]*$ ]] || return 1
+    nnp="$(root_cmd awk "/^NoNewPrivs:/ { print \$2; exit }" "/proc/${main_pid}/status" 2>/dev/null || true)"
+    [[ "$nnp" == "1" ]]
+}
+
 user_unit_active() {
     local state
     state="$(systemctl --user is-active "$legacy_system_name" 2>/dev/null || true)"
@@ -364,6 +375,10 @@ reload_active_instances() {
         [[ -n "$unit" ]] || continue
         if systemctl_root reload "$unit" && unit_active "$unit"; then
             printf '%s manager handed off with runners preserved\n' "$unit"
+            if instance_has_no_new_privs "$unit"; then
+                printf 'warning: %s is still running with inherited NoNewPrivileges=yes; run '\''sudo systemctl restart %s'\'' to apply NoNewPrivileges=no to the manager and existing runners\n' \
+                    "$unit" "$unit" >&2
+            fi
         else
             printf 'warning: %s handoff failed; performing a controlled restart\n' "$unit" >&2
             if ! systemctl_root restart "$unit" || ! unit_active "$unit"; then
@@ -471,6 +486,10 @@ if ((had_binary && had_template && legacy_system_present == 0 && legacy_user_pre
     printf 'served is already installed at %s\n' "$binary_target"
     if ((instance_active)); then
         printf '%s is active\n' "$instance_name"
+        if instance_has_no_new_privs "$instance_name"; then
+            printf 'warning: %s is still running with inherited NoNewPrivileges=yes; run '\''sudo systemctl restart %s'\'' to apply NoNewPrivileges=no to the manager and existing runners\n' \
+                "$instance_name" "$instance_name" >&2
+        fi
     else
         printf '%s remains stopped; start it with: sudo systemctl start %s\n' \
             "$instance_name" "$instance_name"

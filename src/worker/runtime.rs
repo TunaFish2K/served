@@ -380,15 +380,36 @@ async fn deactivate_attaches(
         .await;
 }
 
+fn shell_launch(service: &LoadedService) -> (String, Vec<String>) {
+    #[cfg(target_os = "linux")]
+    if service.config.no_new_privileges {
+        return (
+            "/proc/self/exe".to_owned(),
+            vec![
+                "exec".to_owned(),
+                "--no-new-privileges".to_owned(),
+                "--".to_owned(),
+                "/bin/sh".to_owned(),
+                "-c".to_owned(),
+                service.config.command.clone(),
+            ],
+        );
+    }
+    (
+        "/bin/sh".to_owned(),
+        vec!["-c".to_owned(), service.config.command.clone()],
+    )
+}
+
 fn spawn_pipe_session(
     service: &LoadedService,
     manager_environment: std::collections::BTreeMap<String, String>,
     events: mpsc::Sender<WorkerEvent>,
 ) -> Result<ProcessSession, String> {
-    let mut command = Command::new("/bin/sh");
+    let (program, args) = shell_launch(service);
+    let mut command = Command::new(program);
     command
-        .arg("-c")
-        .arg(&service.config.command)
+        .args(args)
         .current_dir(&service.directory)
         .env_clear()
         .envs(manager_environment)
@@ -549,9 +570,11 @@ async fn spawn_pty_process(service: &LoadedService) -> Result<PtyParts, String> 
                 pixel_height: 0,
             })
             .map_err(|error| error.to_string())?;
-        let mut command = CommandBuilder::new("/bin/sh");
-        command.arg("-c");
-        command.arg(&service.config.command);
+        let (program, args) = shell_launch(&service);
+        let mut command = CommandBuilder::new(program);
+        for arg in args {
+            command.arg(arg);
+        }
         command.cwd(&service.directory);
         for (key, value) in &service.environment {
             command.env(key, value);

@@ -127,6 +127,10 @@ Named commands work from any directory.
 > **sh** **-c**
 > for shell syntax.
 > This command ignores all project configuration and dotenv files.
+> Pass **-&#45;allow-new-privileges**
+> to omit Linux
+> `PR_SET_NO_NEW_PRIVS`
+> when the command requires setuid/setgid helpers or file capabilities; otherwise new privileges remain blocked on Linux.
 > It prints the service name after successful creation.
 > Run services support the same management commands as enabled services.
 > They survive manager handoff and crash recovery while their runner remains alive.

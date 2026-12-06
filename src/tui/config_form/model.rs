@@ -5,17 +5,36 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::path::Path;
 
 pub(super) const TABS: [&str; 4] = ["Basic", "Runtime", "Logs", "Environment"];
-pub(super) const LABELS: [&str; 9] = [
+pub(super) const LABELS: [&str; 10] = [
     "Name",
     "Command",
     "Working directory",
     "Restart policy",
     "PTY",
     "Sync terminal size",
+    "No new privileges",
     "Persist logs",
     "Max bytes / file",
     "Retained files",
 ];
+
+pub(super) fn tab_fields(tab: usize) -> &'static [usize] {
+    match tab {
+        0 => &[0, 1, 2],
+        1 => &[3, 4, 5, 6],
+        2 => &[7, 8, 9],
+        _ => &[],
+    }
+}
+
+pub(super) fn field_location(field: usize) -> (usize, usize) {
+    for tab in 0..3 {
+        if let Some(selected) = tab_fields(tab).iter().position(|&item| item == field) {
+            return (tab, selected);
+        }
+    }
+    (0, 0)
+}
 
 pub(super) enum Editing {
     Text {
@@ -87,7 +106,7 @@ impl Form {
                     0 => "Help / name",
                     1 => "Help / command",
                     2 => "Help / working directory",
-                    7 => "Help / max bytes",
+                    8 => "Help / max bytes",
                     _ => "Help / retained files",
                 };
                 let keys = if *field == 1 {
@@ -149,13 +168,13 @@ impl Form {
         })
     }
     pub fn field(&self) -> usize {
-        self.tab * 3 + self.selected
+        tab_fields(self.tab)[self.selected]
     }
     pub fn count(&self) -> usize {
         if self.tab == 3 {
             self.env_rows().len().max(1)
         } else {
-            3
+            tab_fields(self.tab).len()
         }
     }
     pub fn env_key(&self) -> Option<String> {
@@ -186,7 +205,7 @@ impl Form {
             }
     }
     pub fn disabled(&self, field: usize) -> bool {
-        (field == 5 && !self.config.tty) || (matches!(field, 7 | 8) && !self.config.persist_logs)
+        (field == 5 && !self.config.tty) || (matches!(field, 8 | 9) && !self.config.persist_logs)
     }
     pub fn value(&self, field: usize) -> String {
         if let Some(Editing::Text { input, .. }) = self
@@ -203,9 +222,10 @@ impl Form {
             3 => self.config.restart.as_str().into(),
             4 => self.config.tty.to_string(),
             5 => self.config.sync_rows_cols.to_string(),
-            6 => self.config.persist_logs.to_string(),
-            7 => self.config.log_max_bytes.to_string(),
-            8 => self.config.log_max_files.to_string(),
+            6 => self.config.no_new_privileges.to_string(),
+            7 => self.config.persist_logs.to_string(),
+            8 => self.config.log_max_bytes.to_string(),
+            9 => self.config.log_max_files.to_string(),
             _ => String::new(),
         }
     }
@@ -246,7 +266,8 @@ impl Form {
         match field {
             4 => config.tty = !config.tty,
             5 => config.sync_rows_cols = !config.sync_rows_cols,
-            6 => config.persist_logs = !config.persist_logs,
+            6 => config.no_new_privileges = !config.no_new_privileges,
+            7 => config.persist_logs = !config.persist_logs,
             _ => return,
         }
         self.change(config);
@@ -340,7 +361,7 @@ impl Form {
         }
         match field {
             3 => self.editing = Some(Editing::Choice(policy_index(self.config.restart))),
-            4..=6 => self.toggle(field),
+            4..=7 => self.toggle(field),
             _ => {
                 let original = self.value(field);
                 let mut input = Buffer::new(original.clone());
@@ -394,12 +415,12 @@ impl Form {
                     0 => next.name = input.text.clone(),
                     1 => next.command = input.text.clone(),
                     2 => next.cwd = (!input.text.is_empty()).then(|| input.text.clone()),
-                    7 => {
+                    8 => {
                         next.log_max_bytes = input.text.parse().map_err(|_| {
                             anyhow::anyhow!("Enter a whole number of bytes (1 to {}).", u64::MAX)
                         })?
                     }
-                    8 => {
+                    9 => {
                         next.log_max_files = input.text.parse().map_err(|_| {
                             anyhow::anyhow!("Enter a whole number of files (1 to {}).", u32::MAX)
                         })?
@@ -456,15 +477,16 @@ impl Form {
         } else if self.config.command.trim().is_empty() {
             Some((1, "Command must not be empty."))
         } else if self.config.log_max_bytes == 0 {
-            Some((7, "Max bytes must be greater than zero."))
+            Some((8, "Max bytes must be greater than zero."))
         } else if self.config.log_max_files == 0 {
-            Some((8, "Retained files must be greater than zero."))
+            Some((9, "Retained files must be greater than zero."))
         } else {
             None
         };
         if let Some((field, message)) = error {
-            self.tab = field / 3;
-            self.selected = field % 3;
+            let (tab, selected) = field_location(field);
+            self.tab = tab;
+            self.selected = selected;
             self.set_inline_error(message.into());
             return false;
         }
@@ -489,8 +511,9 @@ impl Form {
             let edit = self.drafts.remove(0);
             match &edit {
                 Editing::Text { field, .. } => {
-                    self.tab = field / 3;
-                    self.selected = field % 3;
+                    let (tab, selected) = field_location(*field);
+                    self.tab = tab;
+                    self.selected = selected;
                 }
                 Editing::Env { old, .. } => {
                     self.tab = 3;
@@ -937,11 +960,11 @@ mod tests {
         f.paste("invalid");
         key(&mut f, Esc);
         assert!(f.editing.is_none());
-        assert!(f.value(7).ends_with("invalid"));
+        assert!(f.value(8).ends_with("invalid"));
         assert_eq!(f.config.log_max_bytes, 10 * 1024 * 1024);
         key(&mut f, Right);
         ctrl(&mut f, 's');
-        assert_eq!(f.field(), 7);
+        assert_eq!(f.field(), 8);
         assert!(f.editing.is_some());
         assert!(f.inline_error.is_some());
         ctrl(&mut f, 'z');
@@ -1046,10 +1069,19 @@ mod tests {
         key(&mut f, Down);
         key(&mut f, Enter);
         assert!(f.config.sync_rows_cols);
+        key(&mut f, Down);
+        assert_eq!(f.field(), 6);
+        assert!(f.config.no_new_privileges);
+        key(&mut f, Char(' '));
+        assert!(!f.config.no_new_privileges);
+        ctrl(&mut f, 'z');
+        assert!(f.config.no_new_privileges);
         ctrl(&mut f, 'z');
         assert!(f.config.tty);
         ctrl(&mut f, 'y');
         assert!(!f.config.tty);
+        ctrl(&mut f, 'y');
+        assert!(!f.config.no_new_privileges);
         ctrl(&mut f, 'r');
         key(&mut f, Enter);
         assert!(!f.config.tty);

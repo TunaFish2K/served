@@ -328,12 +328,12 @@ attach-unavailable 响应。交互式 CLI attach 会警告，并在当前记录�
 - 进程守护程序必须提供安装用户的规范 home；served 使用固定 HOME 路径，不读取 XDG 路径
   覆盖。
 - 可选 systemd 模板使用 `User=%i`，不覆盖该用户主组，拒绝 root 实例，并使用用户 home
-  作为工作目录。它不依赖 system manager 的 `%h` 展开，并在 `multi-user.target` 启用。
+  作为工作目录，设置 `NoNewPrivileges=no`。它不依赖 system manager 的 `%h` 展开，并在 `multi-user.target` 启用。
 - 可选 LaunchDaemon 使用 `UserName` 和安装用户 home，不设置 `GroupName`。它由 system
   launchd 托管，不依赖用户登录会话，并设置 `AbandonProcessGroup` 保留独立 runner。
 - TUI 和命令通过 `$HOME/.local/state/served/runtime/served.sock` 通信。
 - socket 只允许该用户访问。
-- 所有受管服务使用与管理器相同的用户身份。
+- 所有受管服务使用与管理器相同的用户身份。Linux 下默认通过 `noNewPrivileges`（默认 `true`，`served run` 可用 `--allow-new-privileges` 关闭）限制单个服务获取新权限；需要 `sudo`、setuid 工具或文件 capabilities 的服务可显式设为 `false`。
 - 不提供 root 模式、提权、容器隔离、namespace 策略、资源限制、依赖图或健康检查协议。
 - 每个受管服务拥有独立运行器。manager 崩溃或被守护程序重启时，接管机制会保留 runner
   和服务进程。systemd 集成还使用 `KillMode=process`。明确的 shutdown、disable 停止对应
@@ -512,7 +512,7 @@ attach-unavailable 响应。交互式 CLI attach 会警告，并在当前记录�
 48. enabled 与 run 服务可共用工作目录。按目录操作遇到多个候选时拒绝执行并列出
     名称；按名称操作只影响指定服务。
 49. `enable --workdir` 未传 `-f` 时从指定目录发现配置；`run --workdir` 的默认名称取最终
-    工作目录名，仍忽略项目配置。manager 协议为 v10，runner wire 保持 v1。
+    工作目录名，仍忽略项目配置。manager 协议为 v11，runner wire 保持 v1。
 
 50. PTY 和 pipe 服务支持 start/stop；重复操作成功，运行中 start 不读取配置，停止后 start
     校验新配置，失败保持停止。保留注册、runner、历史，stop 断开 attach，restart 可解除停止。

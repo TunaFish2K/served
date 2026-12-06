@@ -45,6 +45,17 @@ Allocate a runner-owned PTY; false uses pipes.
 Boolean, default true.
 Follow the active attach client's terminal dimensions for PTY services.
 Ignored for pipe services.
+.It Ic noNewPrivileges
+Boolean, default true.
+On Linux, apply
+.Dv PR_SET_NO_NEW_PRIVS
+when starting the service shell, blocking setuid/setgid binaries such as
+.Xr sudo 8
+or
+.Xr fusermount 1
+and file capabilities.
+Set to false for services that require privilege transitions or capabilities.
+Has no effect on macOS.
 .It Ic restart
 One of never (default), on-failure, or always.
 On-failure restarts nonzero exits; always also restarts successful exits.
@@ -137,6 +148,7 @@ These are runtime implementation files, not project configuration.
   cwd: "/srv/api",
   tty: false,
   syncRowsCols: true,
+  noNewPrivileges: true,
   restart: "on-failure",
   persist_logs: true,
   log_max_bytes: 10485760,
@@ -146,7 +158,7 @@ These are runtime implementation files, not project configuration.
 .Ed
 .Sh COMPATIBILITY
 Independent configuration paths and working directories require served 0.9.0 or later.
-Client and manager must agree on the manager protocol version (v10 for persistent run services).
+Client and manager must agree on the manager protocol version (v11 for per-service noNewPrivileges).
 Runner protocol v1 remains compatible with existing runners.
 Use the official installation upgrade path when updating an installed manager.
 .Sh SEE ALSO

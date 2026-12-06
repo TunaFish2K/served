@@ -31,7 +31,9 @@ The full Linux package installs the shared `/usr/local/bin/served` and
 does not call `systemctl` or D-Bus.
 
 The template uses `User=%i`. Each instance gets that account's login environment, home directory,
-socket, registry, runners, and services. It refuses the `root` instance and does not set `Group=`.
+socket, registry, runners, and services. It refuses the `root` instance, does not set `Group=`,
+and sets `NoNewPrivileges=no` so per-service `noNewPrivileges` (default `true`) controls privilege
+elevation on Linux rather than locking down the entire manager irreversibly.
 To add another account:
 
 ```bash
@@ -45,7 +47,10 @@ sudo systemctl enable --now served@alice.service
 **Upgrades** keep every instance's enabled and active state. When the shared binary changes, the
 installer reloads every active `served@*.service`. If a handoff fails, that instance gets a
 controlled restart. Stopped instances stay stopped. If a file or service step fails, the installer
-restores the previous shared files and tries to restore each instance's recorded state.
+restores the previous shared files and tries to restore each instance's recorded state. When
+upgrading an active instance that was originally started under an older unit with
+`NoNewPrivileges=yes`, an in-place reload cannot clear the inherited kernel flag, so the installer
+prints a reminder to run `sudo systemctl restart <unit>` for that instance.
 
 **Legacy layouts**: the installer detects `/etc/systemd/system/served.service`,
 `~/.config/systemd/user/served.service`, and `~/.local/bin/served`, and checks that a fixed unit
@@ -164,7 +169,7 @@ closes, attach reports the original error and does not retry.
 
 ## Compatibility
 
-Client and manager use manager protocol v10. Runner protocol v1 stays compatible with existing
+Client and manager use manager protocol v11. Runner protocol v1 stays compatible with existing
 runners. A handoff can keep an older runner that does not support `start`/`stop`. Those commands then
 return an error and leave it unchanged. To upgrade such a service, disable it and enable it again
 with its original configuration source and `--workdir`, or recreate the run service with its original

@@ -100,6 +100,8 @@ pub struct ServiceConfig {
     pub tty: bool,
     #[serde(rename = "syncRowsCols", default = "default_sync_rows_cols")]
     pub sync_rows_cols: bool,
+    #[serde(rename = "noNewPrivileges", default = "default_no_new_privileges")]
+    pub no_new_privileges: bool,
     #[serde(default)]
     pub restart: RestartPolicy,
     #[serde(default)]
@@ -117,6 +119,10 @@ fn default_tty() -> bool {
 }
 
 fn default_sync_rows_cols() -> bool {
+    true
+}
+
+fn default_no_new_privileges() -> bool {
     true
 }
 
@@ -162,6 +168,7 @@ impl ServiceConfig {
             cwd: None,
             tty: true,
             sync_rows_cols: true,
+            no_new_privileges: true,
             restart: RestartPolicy::OnFailure,
             persist_logs: true,
             log_max_bytes: DEFAULT_LOG_MAX_BYTES,
@@ -438,6 +445,11 @@ fn template_source(directory: &Path) -> String {
   // This setting has no effect for pipe services.
   syncRowsCols: {sync_rows_cols},
 
+  // Prevent privilege elevation (setuid/setgid binaries such as sudo or
+  // fusermount, and file capabilities) via PR_SET_NO_NEW_PRIVS on Linux.
+  // Set false for services that need sudo or capabilities. No effect on macOS.
+  noNewPrivileges: {no_new_privileges},
+
   // Restart policy after the process exits: 'never', 'on-failure', or 'always'.
   // 'on-failure' restarts only a non-zero exit; 'always' also restarts success.
   restart: "{restart}",
@@ -466,6 +478,7 @@ fn template_source(directory: &Path) -> String {
         command = config.command,
         tty = config.tty,
         sync_rows_cols = config.sync_rows_cols,
+        no_new_privileges = config.no_new_privileges,
         restart = match config.restart {
             RestartPolicy::Never => "never",
             RestartPolicy::OnFailure => "on-failure",
@@ -802,6 +815,7 @@ mod tests {
         assert!(source.contains("env: {"));
         assert!(source.contains("log_max_bytes:"));
         assert!(source.contains("log_max_files:"));
+        assert!(source.contains("noNewPrivileges: true,"));
         assert!(directory.path().join(CONFIG_FILE).is_file());
         assert!(!directory.path().join(ENV_FILE).exists());
         assert!(!directory.path().join(".env").exists());
@@ -813,10 +827,28 @@ mod tests {
     }
 
     #[test]
+    fn no_new_privileges_defaults_to_true_and_serializes_as_camel_case() {
+        let directory = tempdir().expect("tempdir");
+        fs::write(
+            directory.path().join(CONFIG_FILE),
+            r#"{"name":"api","command":"echo ok","noNewPrivileges":false}"#,
+        )
+        .expect("config");
+        let service = load_service(directory.path(), &BTreeMap::new()).expect("load");
+        assert!(!service.config.no_new_privileges);
+        let encoded = serde_json::to_value(&service.config).expect("serialize config");
+        assert_eq!(
+            encoded.get("noNewPrivileges"),
+            Some(&serde_json::Value::Bool(false))
+        );
+    }
+
+    #[test]
     fn omitted_fields_keep_legacy_defaults() {
         let config: ServiceConfig = json5::from_str("{name:'api',command:'true'}").unwrap();
         assert_eq!(config.restart, RestartPolicy::Never);
         assert!(!config.persist_logs);
+        assert!(config.no_new_privileges);
     }
 
     #[test]

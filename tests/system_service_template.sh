@@ -32,6 +32,7 @@ grep -Fq 'ExecReload=/usr/local/bin/served daemon --handoff' "$rendered_path"
 grep -Fq 'RestartPreventExitStatus=75' "$rendered_path"
 grep -Fq 'SuccessExitStatus=75' "$rendered_path"
 grep -Fq 'KillMode=process' "$rendered_path"
+grep -Fq 'NoNewPrivileges=no' "$rendered_path"
 if grep -Fq '%h' "$rendered_path"; then
     printf 'error: system service template must not use %%h for home paths\n' >&2
     exit 1

@@ -15,13 +15,7 @@ SERVED(1) - General Commands Manual
 \[**-e**&nbsp;*editor*&nbsp;|&nbsp;**-&#45;path**]\
 **served**
 **enable**
-\[**-f**&nbsp;*file*]
-\[**-&#45;workdir**&nbsp;*directory*]\
-**served**
-**run**
-\[*options*]
-**-**&zwnj;**-**
-*program*&nbsp;\[*arguments&nbsp;...*]\
+\[**-f**&nbsp;*file*]\
 **served**
 **start**&nbsp;|&nbsp;**stop**&nbsp;|&nbsp;**disable**&nbsp;|&nbsp;**restart**&nbsp;|&nbsp;**attach**
 \[*name*]\
@@ -52,7 +46,7 @@ A manager must already be running for service management commands;
 **edit**
 works without a manager.
 
-Service names are unique across enabled and run services.
+Service names are unique across all managed services.
 Multiple services may share a working directory.
 Lifecycle and history commands with no name match the current working directory.
 If several services match, the command fails and lists names to choose from.
@@ -107,44 +101,27 @@ Named commands work from any directory.
 
 **enable**
 
-> Load configuration, register an enabled service, and start it.
+> Load configuration, register a service symlink under
+> *~/.config/served/enabled/*,
+> and start it.
 > **-f**, **-&#45;file** *file*
-> selects an explicit JSON5 file without filename discovery or deprecation warnings.
-> A missing or invalid explicit file is an error; no fallback occurs. **-&#45;workdir** *directory*
-> sets a persistent working directory override.
-> Without an explicit file, discover configuration in this directory, or in the current directory
-> if no working directory was specified.
+> selects an explicit JSON5 file without filename discovery or deprecation warnings, and creates a
+> symlink directly to that file.
+> Without
+> **-f**,
+> discover configuration in the current directory and create a symlink to that directory.
+> A missing or invalid explicit file is an error; no fallback occurs.
+> Configure the process working directory via
+> **cwd**
+> inside the configuration file.
 > The effective directory must exist.
 > See
 > [served(5)](config.md)
 > for resolution and registration details.
 
-**run**
-
-> Create and start a persistent run service from the arguments after
-> **-**&zwnj;**-**.
-> Arguments retain their original boundaries; use an explicit
-> **sh** **-c**
-> for shell syntax.
-> This command ignores all project configuration and dotenv files.
-> Pass **-&#45;allow-new-privileges**
-> to omit Linux
-> `PR_SET_NO_NEW_PRIVS`
-> when the command requires setuid/setgid helpers or file capabilities; otherwise new privileges remain blocked on Linux.
-> It prints the service name after successful creation.
-> Run services support the same management commands as enabled services.
-> They survive manager handoff and crash recovery while their runner remains alive.
-> Definitions are stored privately in ~/.config/served/run/&lt;name&gt;.json with the original
-> command, working directory, options, and complete environment snapshot.
-> Normal shutdown preserves them; the next manager start or host reboot restores them.
-> The restart policy controls program exits, not recovery at manager startup.
-> Missing directories or startup failures retain the definition for a later manager start.
-> Upgrade migrates matching legacy temporary definitions only when their runner is alive.
-> Migration preserves service PIDs; failed writes retain the old definition and process for retry.
-
 **disable**
 
-> Stop the named service and remove its enable record or persistent run definition.
+> Stop the named service and remove its enable symlink.
 > Persistent logs remain available on disk.
 
 **start**
@@ -152,9 +129,8 @@ Named commands work from any directory.
 > Start a stopped or failed managed service.
 > Do not register an unknown service.
 > A running, starting, or automatically restarting service is unchanged, without reloading configuration.
-> For a stopped enabled service, reload and validate its registered source before starting.
+> For a stopped service, reload and validate its registered configuration before starting.
 > Invalid configuration leaves it stopped.
-> Run services reuse their original definition and environment.
 
 **stop**
 
@@ -165,22 +141,20 @@ Named commands work from any directory.
 > Manual stop survives handoff, relinquish, and manager crash recovery while the runner is alive.
 > A live manager also preserves a known manual stop when replacing a failed runner.
 > If both are lost, there is no durable stop flag.
-> Normal shutdown followed by a fresh manager start, or a host reboot, starts both enabled and run services again.
+> Normal shutdown followed by a fresh manager start, or a host reboot, starts all enabled services again.
 > Use disable to cancel future recovery.
 
 **restart**
 
-> Validate and reload an enabled service from its registered source before stopping its old process.
+> Validate and reload a service from its registered configuration before stopping its old process.
 > An invalid configuration or directory leaves the old process running.
-> Run services reuse their original launch definition.
-> Renaming an enabled service requires disable, configuration edit, and enable.
+> Renaming a service requires disable, configuration edit, and enable.
 > Restart also starts a stopped service.
 > There is no separate service-level reload command.
 
 > Start and stop require a runner with support for these operations.
 > An older runner retained during an upgrade returns an error and is left unchanged.
-> Disable it, then enable again with its original configuration source and working directory override,
-> or recreate the run service with its original arguments and environment.
+> Disable it, then enable it again.
 > This recreation discards in-memory history; persistent logs remain.
 
 **attach**
@@ -224,7 +198,7 @@ Named commands work from any directory.
 
 **list**
 
-> Print managed services, their kind, state, PID, TTY mode, restart policy, and effective directory.
+> Print managed services, their state, PID, TTY mode, restart policy, and effective directory.
 > A listed service may have exited; inspect its state and history.
 
 **daemon**
@@ -238,7 +212,7 @@ Named commands work from any directory.
 **shutdown**
 
 > Stop the manager and all managed runners.
-> Enabled and run registrations remain for the next manager start.
+> Enabled registrations remain for the next manager start.
 
 # OPTIONS
 
@@ -255,15 +229,15 @@ The global **-&#45;output** *text|json*
 option works before or after a subcommand; text is the default.
 JSON emits one newline-terminated document to stdout on success or failure.
 Diagnostics and tracing go to stderr.
-Success has schema\_version=2, ok=true, and data.
-Failure has schema\_version=2, ok=false, and error with code and message.
+Success has schema\_version=3, ok=true, and data.
+Failure has schema\_version=3, ok=false, and error with code and message.
 Codes are invalid\_arguments and operation\_failed; do not parse message text.
-List data contains services with kind enabled or run; run data contains name; path queries contain path.
-Schema version 2 replaces the previous temporary kind with persistent run services.
+List data contains services; path queries contain path.
+Schema version 3 removes the run command, enable --workdir, and the service kind field.
 Other management actions return an empty data object.
 History data has service, id, current, persisted, raw\_bytes, total\_lines, and content.
 History --list data has service and records with id, bytes, current, and persisted.
-Service states and kinds use lowercase strings.
+Service states use lowercase strings.
 Legacy history --json conflicts with an explicit --output and remains unwrapped.
 JSON mode rejects attach, foreground daemon, internal runner, missing subcommands,
 and editor launches before any side effects.
@@ -271,49 +245,6 @@ Use edit --path or history content/path queries instead.
 One-shot daemon --handoff and --relinquish accept JSON output.
 The -V, --version, and version entries share the same text and JSON output.
 Explicit --help retains its normal text format.
-
-# RUN OPTIONS
-
-**-&#45;name** *name*
-
-> Service name; defaults to a sanitized form of the final working directory name.
-
-**-&#45;workdir** *directory*
-
-> Process working directory; defaults to the invocation directory.
-
-**-&#45;no-tty**
-
-> Use pipes instead of the default PTY.
-
-**-&#45;no-sync-rows-cols**
-
-> Keep the initial PTY size instead of following the attach client's terminal size.
-
-**-&#45;restart** *policy*
-
-> One of never, on-failure, or always.
-> Default: never.
-
-**-&#45;persist-logs**
-
-> Persist raw output on disk.
-> Default: memory-only output.
-
-**-&#45;log-max-bytes** *bytes*
-
-> Maximum size of a persistent log segment.
-> Default: 10485760; must be positive.
-
-**-&#45;log-max-files** *count*
-
-> Number of archived persistent segments.
-> Default: 3; must be positive.
-
-**-&#45;env** *KEY=VALUE*
-
-> Override one manager environment value with a literal value.
-> Repeat for multiple values; the last duplicate key wins.
 
 # TUI CONTROLS
 
@@ -333,7 +264,7 @@ While the manager is unavailable, the list is marked stale and service actions a
 Success messages clear after three seconds; errors remain until dismissed.
 In history, Enter opens a run; PageUp/PageDown and Home/End navigate its content.
 Actions Edit and standalone served edit share the configuration form in full builds.
-Edit remains visible but unavailable for run services.
+Edit remains visible but unavailable if a service's configuration path is missing.
 Closing the form from Actions returns to the service menu.
 
 # ENVIRONMENT
@@ -366,15 +297,14 @@ A manager intentionally relinquishing control exits with status 75.
 # EXAMPLES
 
 	served edit -f /configs/api.json5
-	served enable -f /configs/api.json5 --workdir /srv/api
-	served run --name worker --workdir /srv/api -- ./worker
+	served enable -f /configs/api.json5
 	served list
 	served history api --json
 	served restart api
-	served disable worker
+	served disable api
 
 # SEE ALSO
 
 [served(5)](config.md)
 
-served - September 24, 2026
+served - December 14, 2026

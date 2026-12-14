@@ -45,18 +45,18 @@
 | 35 | Linux release smoke | 两个 `served@<user>` 实例的 socket 和生命周期隔离 |
 | 36 | Linux release smoke | `scripts/install.sh` 的旧 fixed unit 迁移路径 |
 | 37 | Linux release smoke | `scripts/uninstall.sh` 的共享文件保留路径 |
-| 38 | `cargo test` | CLI run parser、argv quoting 和 `manager_smoke::run_creates_a_full_temporary_service_without_reading_config_files` |
-| 39 | `cargo test` | run 服务的 list/attach/history/restart/disable 与冲突集成路径 |
-| 40 | `cargo test` | `manager_smoke::manager_crash_preserves_a_temporary_service_for_adoption` |
+| 38 | `cargo test` | `cli::removed_run_subcommand_and_enable_workdir_are_rejected`、`tests/cli_output.rs` 验证 `run` 与 `enable --workdir` 已拒绝 |
+| 39 | `cargo test`、`make shellcheck` | `manager_smoke::legacy_non_symlink_and_run_artifacts_are_warned_and_ignored_without_affecting_valid_services` 与安装脚本旧记录检测 |
+| 40 | `cargo test` | `manager::tests::enabled_source_accepts_directory_and_file_symlinks_only`、`manager_smoke::custom_sources_and_shared_workdirs_survive_recovery` |
 | 41 | `make launchd-check`、macOS release smoke | `plutil`、身份、HOME 和生命周期字段检查 |
 | 42 | macOS release smoke | 活动 LaunchDaemon handoff、PID 保留、未加载状态和失败回滚 |
 | 43 | macOS release smoke | 当前实例卸载、用户数据与其他实例共享文件保留 |
 | 44 | `make installer-check` | 平台资产选择、checksum 失败和 `install.sh --yes` mock 测试 |
 | 45 | `cargo test` | `config_filename_cli::explicit_file_creates_parents_and_preserves_existing_source`、`explicit_legacy_file_bypasses_discovery_and_deprecation` |
 | 46 | `cargo test` | `config::explicit_source_resolves_cwd_and_environment_independently`、`manager_smoke::custom_sources_and_shared_workdirs_survive_recovery` |
-| 47 | `cargo test` | `manager_smoke::custom_sources_and_shared_workdirs_survive_recovery`、`workdir_discovery_and_legacy_sources_remain_distinct` |
+| 47 | `cargo test` | `manager_smoke::custom_sources_and_shared_workdirs_survive_recovery`、`legacy_config_filename_and_cwd_updates_use_directory_symlink` |
 | 48 | `cargo test` | `manager_smoke::custom_sources_and_shared_workdirs_survive_recovery` |
-| 49 | `cargo test` | `manager_smoke::workdir_discovery_and_legacy_sources_remain_distinct`、runner v1 wire tests |
+| 49 | `cargo test` | `protocol::service_info_omits_removed_kind_field`、`tests/cli_output.rs`（schema v3）、runner v1 wire tests |
 | 50 | `cargo test` | `manager_smoke::start_stop_preserve_registration_history_and_reload_only_when_stopped` |
 | 51 | `cargo test` | `manager_smoke::stopped_services_survive_adoption_and_all_services_return_after_shutdown`、`stopped_runner_replacement_does_not_launch_a_process`、`handoff_reaps_stopped_runners_and_preserves_manual_stop` |
 | 52 | `cargo test` | `manager_smoke::stop_cancels_backoff_and_start_stop_handle_quick_exits`、runner 停止失败与有界事件队列测试 |
@@ -65,8 +65,8 @@
 
 ## 重写兼容 gate
 
-- `protocol::run_request_keeps_the_v7_wire_shape` 固定未改变的 Run JSON。
-- `protocol::enable_v8_preserves_independent_file_and_workdir` 固定 manager v8 Enable 字段。
+- `protocol::enable_preserves_directory_and_optional_file` 固定 manager v12 Enable 字段。
+- `protocol::service_info_omits_removed_kind_field` 固定 `ServiceInfo` 不含已移除的 `kind`。
 - `runner_protocol::runner_status_keeps_the_v1_wire_shape` 固定既有 runner v1 status JSON。
 - `runner_protocol::watch_status_is_an_additive_v1_request` 固定新增订阅仍属于 additive v1。
 - `manager::watcher::falls_back_to_status_polling_for_an_older_v1_runner` 验证旧 runner 回退。
@@ -88,7 +88,7 @@
 - Linux stat 解析测试区分僵尸、死亡与暂停、不可中断睡眠；缺失 PID 和启动时间不匹配仍拒绝。
 - `manager::reaper` 测试验证只回收启动时捕获的子进程，不抢走 Tokio 新子进程的退出状态，
   并排除非子进程及不匹配的身份。
-- `manager_smoke::handoff_reaps_stopped_runners_and_preserves_manual_stop` 覆盖 enabled/run：
+- `manager_smoke::handoff_reaps_stopped_runners_and_preserves_manual_stop` 覆盖目录软链接与显式文件软链接服务：
   stop → handoff → 杀死 runner → 重建且保持停止 → start，以及第二次 handoff 后的 disable。
   测试要求旧 PID 被回收，不仅是业务进程已停止。
 
@@ -109,14 +109,8 @@ start/stop、默认取消、attach 返回、历史阅读、禁用确认与退出
 - `tests/linux_variant_install.py` 在临时目录运行真实安装／回滚函数，仅替换 systemd 调用，验证两种构建接管时服务 PID 不变及失败回滚。
 - `tests/macos_install_smoke.sh` 在 macOS CI 中验证两种包及双向切换；本机 Linux 不代替 macOS 验收。
 
-## run 默认持久托管
+## 纯软链接注册表与旧数据忽略
 
-- `run_cold_start_preserves_definition_and_disable_prevents_recovery` 覆盖 PTY/pipe、manager 和
-  runner 同时丢失、restart=never、参数与环境保留、持久日志及 disable 后不恢复。
-- `stopped_services_survive_adoption_and_all_services_return_after_shutdown` 覆盖手动停止的
-  handoff/崩溃接管，以及正常 shutdown 后 enabled/run 均恢复。
-- `legacy_run_migration_preserves_pid_and_retries_failed_publication` 覆盖迁移失败保留进程、
-  重试、发布后中断的重复迁移，以及失效旧记录不复活。
-- `run_missing_directory_retains_registration_and_reserves_name` 覆盖目录缺失时保留定义、
-  阻止同名 run/enable，以及目录恢复后的再次启动。
-- manager 单元测试覆盖持久记录权限、幂等发布和冲突拒绝；JSON/CLI 测试使用 schema v2。
+- `manager::tests::enabled_source_accepts_directory_and_file_symlinks_only` 验证 `enabled/` 仅接受指向目录或配置文件的软链接，拒绝非软链接 JSON。
+- `manager_smoke::legacy_non_symlink_and_run_artifacts_are_warned_and_ignored_without_affecting_valid_services` 验证遗留 `enabled/` 非软链接文件、`~/.config/served/run/` 和 `transient.json` 被记录警告、保留原文件并被忽略，同时合规软链接服务正常恢复与运行。
+- `tests/cli_output.rs` 与 `tests/manager_smoke.rs` 验证 CLI JSON schema v3（移除 `kind` 字段）及 `run`/`enable --workdir` 参数拒绝。

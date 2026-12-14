@@ -271,8 +271,7 @@ pub(crate) fn resolve_config_file(directory: &Path) -> Option<ResolvedConfigFile
 }
 
 /// The durable configuration location, independent of the process working directory.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "path", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServiceSource {
     Directory(PathBuf),
     File(PathBuf),
@@ -284,7 +283,6 @@ pub fn load_service(
 ) -> Result<LoadedService, ConfigError> {
     load_source(
         &ServiceSource::Directory(directory.as_ref().to_owned()),
-        None,
         manager_environment,
     )
 }
@@ -301,7 +299,6 @@ pub fn canonical_directory(directory: &Path) -> Result<PathBuf, ConfigError> {
 
 pub fn load_source(
     source: &ServiceSource,
-    workdir: Option<&Path>,
     manager_environment: &BTreeMap<String, String>,
 ) -> Result<LoadedService, ConfigError> {
     let config_file = match source {
@@ -334,14 +331,11 @@ pub fn load_source(
     config.validate()?;
     let config_directory = config_file.parent().expect("absolute configuration path");
     let configured_cwd = config.cwd.take();
-    let directory = match workdir {
-        Some(directory) => canonical_directory(directory)?,
-        None => canonical_directory(
-            &configured_cwd
-                .map(|cwd| config_directory.join(cwd))
-                .unwrap_or_else(|| config_directory.to_owned()),
-        )?,
-    };
+    let directory = canonical_directory(
+        &configured_cwd
+            .map(|cwd| config_directory.join(cwd))
+            .unwrap_or_else(|| config_directory.to_owned()),
+    )?;
     let mut environment = manager_environment.clone();
     let env_path = config_directory.join(ENV_FILE);
     if env_path.exists() {
@@ -429,7 +423,7 @@ fn template_source(directory: &Path) -> String {
   name: "{name}",
 
   // Working directory, relative to this file or absolute. null uses this file's
-  // directory. An enable --workdir override takes priority until re-enabled.
+  // directory.
   cwd: null,
 
   // Shell script executed with `/bin/sh -c` from the resolved working directory.
@@ -500,8 +494,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let configs = root.path().join("configs");
         let configured = root.path().join("configured");
-        let override_dir = root.path().join("override");
-        for directory in [&configs, &configured, &override_dir] {
+        for directory in [&configs, &configured] {
             fs::create_dir(directory).unwrap();
         }
         let path = configs.join("api.custom");
@@ -512,9 +505,9 @@ mod tests {
         .unwrap();
         fs::write(configs.join(CONFIG_FILE), "invalid").unwrap();
         fs::write(configs.join(ENV_FILE), "VALUE=dotenv\nFROM_CONFIG=yes").unwrap();
-        fs::write(override_dir.join(ENV_FILE), "FROM_CONFIG=no").unwrap();
+        fs::write(configured.join(ENV_FILE), "FROM_CONFIG=no").unwrap();
         let source = ServiceSource::File(path.clone());
-        let loaded = load_source(&source, None, &BTreeMap::new()).unwrap();
+        let loaded = load_source(&source, &BTreeMap::new()).unwrap();
         assert_eq!(loaded.directory, fs::canonicalize(&configured).unwrap());
         assert_eq!(
             loaded.config_file.as_ref(),
@@ -523,29 +516,23 @@ mod tests {
         assert_eq!(loaded.config.cwd, None);
         assert_eq!(loaded.environment["VALUE"], "config");
         assert_eq!(loaded.environment["FROM_CONFIG"], "yes");
-        let loaded = load_source(&source, Some(&override_dir), &BTreeMap::new()).unwrap();
-        assert_eq!(loaded.directory, fs::canonicalize(&override_dir).unwrap());
-        assert_eq!(loaded.environment["FROM_CONFIG"], "yes");
         fs::write(&path, "{name:'api', command:'pwd'}").unwrap();
         assert_eq!(
-            load_source(&source, None, &BTreeMap::new())
-                .unwrap()
-                .directory,
+            load_source(&source, &BTreeMap::new()).unwrap().directory,
             fs::canonicalize(&configs).unwrap()
         );
         fs::write(&path, "{name:'api', command:'pwd', cwd:'missing'}").unwrap();
         assert!(matches!(
-            load_source(&source, None, &BTreeMap::new()),
+            load_source(&source, &BTreeMap::new()),
             Err(ConfigError::MissingDirectory(_))
         ));
-        assert!(load_source(&source, Some(&override_dir), &BTreeMap::new()).is_ok());
         fs::write(&path, "invalid").unwrap();
         assert!(matches!(
-            load_source(&source, None, &BTreeMap::new()),
+            load_source(&source, &BTreeMap::new()),
             Err(ConfigError::Json5 { .. })
         ));
         fs::remove_file(&path).unwrap();
-        assert!(load_source(&source, None, &BTreeMap::new()).is_err());
+        assert!(load_source(&source, &BTreeMap::new()).is_err());
     }
 
     #[test]

@@ -40,12 +40,6 @@ served list      # check that it is running
 served attach    # watch its output; Ctrl-C detaches and leaves it running
 ```
 
-To run a command without writing a config file:
-
-```bash
-served run --name bot -- python bot.py
-```
-
 Run `served` with no arguments to open the interactive service menu.
 
 ## Configuration
@@ -73,8 +67,8 @@ Run `served` with no arguments to open the interactive service menu.
 | `env` | `{}` | Extra environment variables; these override the manager's |
 
 Changes take effect after `served restart`, which validates the new config before it stops the old
-process. To keep configs elsewhere, use `served enable -f path/to/api.json5 --workdir /srv/api`.
-See `man 5 served` for all details.
+process. To keep configs outside a project directory, set `cwd` inside the config file and run
+`served enable -f path/to/api.json5`. See `man 5 served` for all details.
 
 ## Everyday commands
 
@@ -87,9 +81,8 @@ See `man 5 served` for all details.
 | `served stop [name]` / `start [name]` | Pause or resume without unregistering |
 | `served history [name]` | Open the latest log; `--stdout` prints it |
 | `served edit` | Edit the config |
-| `served enable` | Register and start the project in this directory |
+| `served enable [-f path]` | Register and start a project or explicit config file |
 | `served disable [name]` | Stop and unregister; logs on disk are kept |
-| `served run -- <cmd...>` | Run a command as a service without a config file |
 
 Inside a project directory, you can leave out the name. Services come back after a reboot unless you
 disable them. Add `--output json` for scripts ([CLI contract](docs/CLI-INTERFACE.md)). For every

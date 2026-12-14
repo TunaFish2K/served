@@ -1,5 +1,4 @@
 use std::{
-    collections::BTreeMap,
     io::{ErrorKind, IsTerminal},
     path::{Path, PathBuf},
     process,
@@ -7,15 +6,12 @@ use std::{
 
 use crate::{
     attach, client,
-    config::{
-        DEFAULT_LOG_MAX_BYTES, DEFAULT_LOG_MAX_FILES, default_service_name, prepare_config_file,
-        prepare_explicit_config,
-    },
+    config::{prepare_config_file, prepare_explicit_config},
     editor,
     logs::DEFAULT_CHUNK_LIMIT,
     manager,
     paths::ServedPaths,
-    protocol::{HistoryRecord, Request, Response, RunSpec, ServiceKind, Target},
+    protocol::{HistoryRecord, Request, Response, Target},
     runner,
 };
 use anyhow::{Context, Result, bail};
@@ -43,7 +39,7 @@ struct Cli {
     /// Print build version and capabilities (same as the version command).
     #[arg(short = 'V', long)]
     version: bool,
-    /// Output format for one-shot commands (JSON schema version 2).
+    /// Output format for one-shot commands (JSON schema version 3).
     #[arg(long, global = true, value_enum)]
     output: Option<OutputFormat>,
     #[command(subcommand)]
@@ -96,45 +92,6 @@ enum Command {
         /// Explicit configuration path, parsed as JSON5 regardless of filename.
         #[arg(short = 'f', long, value_name = "PATH")]
         file: Option<PathBuf>,
-        /// Working directory override, saved for subsequent restarts.
-        #[arg(long, value_name = "DIR")]
-        workdir: Option<PathBuf>,
-    },
-    /// Create a persistent service from command-line options and start it.
-    Run {
-        /// Process working directory. Defaults to the invocation directory.
-        #[arg(long, value_name = "DIR")]
-        workdir: Option<PathBuf>,
-        /// Service name. Defaults to the working directory name.
-        #[arg(long)]
-        name: Option<String>,
-        /// Use pipes instead of allocating a PTY.
-        #[arg(long)]
-        no_tty: bool,
-        /// Keep the initial PTY size instead of following an attach client.
-        #[arg(long)]
-        no_sync_rows_cols: bool,
-        /// Allow privilege escalation via setuid/setgid or file capabilities on Linux.
-        #[arg(long)]
-        allow_new_privileges: bool,
-        /// Restart policy after the process exits.
-        #[arg(long, default_value = "never", value_parser = ["never", "on-failure", "always"])]
-        restart: String,
-        /// Persist complete raw output under the served state directory.
-        #[arg(long)]
-        persist_logs: bool,
-        /// Maximum bytes in one persistent log segment.
-        #[arg(long, default_value_t = DEFAULT_LOG_MAX_BYTES)]
-        log_max_bytes: u64,
-        /// Number of archived persistent log segments to retain.
-        #[arg(long, default_value_t = DEFAULT_LOG_MAX_FILES)]
-        log_max_files: u32,
-        /// Add or replace one literal environment value.
-        #[arg(long, value_name = "KEY=VALUE")]
-        env: Vec<String>,
-        /// Program and arguments. Use an explicit `sh -c` for shell syntax.
-        #[arg(last = true, required = true, num_args = 1..)]
-        argv: Vec<String>,
     },
     /// Disable the current service, or a managed service by name.
     Disable { name: Option<String> },
@@ -372,58 +329,16 @@ async fn execute(command: Option<Command>, json_output: bool) -> Result<Value> {
         Some(Command::Shutdown) => manager::request_shutdown(paths).await?,
         Some(Command::Runner { name, socket }) => runner::run(name, socket).await?,
         Some(Command::Exec { .. }) => unreachable!("exec handled before loading paths"),
-        Some(Command::Enable { file, workdir }) => {
+        Some(Command::Enable { file }) => {
             let current = std::env::current_dir().context("read current directory")?;
-            let workdir = workdir.map(|path| current.join(path));
-            let directory = workdir.as_deref().unwrap_or(&current);
             client::expect_ok(
                 &paths,
                 Request::Enable {
-                    directory: directory.display().to_string(),
+                    directory: current.display().to_string(),
                     file: file.map(|path| current.join(path).display().to_string()),
-                    workdir: workdir.as_ref().map(|path| path.display().to_string()),
                 },
             )
             .await?;
-        }
-        Some(Command::Run {
-            workdir,
-            name,
-            no_tty,
-            no_sync_rows_cols,
-            allow_new_privileges,
-            restart,
-            persist_logs,
-            log_max_bytes,
-            log_max_files,
-            env,
-            argv,
-        }) => {
-            let directory = std::env::current_dir().context("read current directory")?;
-            let directory = crate::config::canonical_directory(
-                &workdir
-                    .map(|path| directory.join(path))
-                    .unwrap_or(directory),
-            )?;
-            let name = name.unwrap_or_else(|| default_service_name(&directory));
-            let spec = RunSpec {
-                directory: directory.display().to_string(),
-                name: name.clone(),
-                argv,
-                tty: !no_tty,
-                sync_rows_cols: !no_sync_rows_cols,
-                no_new_privileges: !allow_new_privileges,
-                restart,
-                persist_logs,
-                log_max_bytes,
-                log_max_files,
-                env: parse_environment(env)?,
-            };
-            client::expect_ok(&paths, Request::Run { spec }).await?;
-            if !json_output {
-                print_text(&format!("{name}\n")).await?;
-            }
-            return Ok(json!({"name": name}));
         }
         Some(Command::Disable { name }) => {
             client::expect_ok(
@@ -521,10 +436,9 @@ async fn print_list(paths: &ServedPaths, json_output: bool) -> Result<Value> {
     let mut text = String::new();
     for service in services {
         text.push_str(&format!(
-            "{:<18} {:<11} kind={:<9} pid={:<7} tty={} restart={} {}\n",
+            "{:<18} {:<11} pid={:<7} tty={} restart={} {}\n",
             service.name,
             format_state(&service.state),
-            format_kind(&service.kind),
             service
                 .pid
                 .map(|pid| pid.to_string())
@@ -538,20 +452,6 @@ async fn print_list(paths: &ServedPaths, json_output: bool) -> Result<Value> {
         print_text(&text).await?;
     }
     Ok(data)
-}
-
-fn parse_environment(values: Vec<String>) -> Result<BTreeMap<String, String>> {
-    let mut environment = BTreeMap::new();
-    for value in values {
-        let (key, value) = value
-            .split_once('=')
-            .ok_or_else(|| anyhow::anyhow!("invalid --env value; expected KEY=VALUE"))?;
-        if key.is_empty() || key.contains('\0') {
-            bail!("invalid environment key {key:?}");
-        }
-        environment.insert(key.to_owned(), value.to_owned());
-    }
-    Ok(environment)
 }
 
 struct HistoryOptions {
@@ -851,13 +751,6 @@ fn format_state(state: &crate::protocol::ServiceState) -> &'static str {
     }
 }
 
-fn format_kind(kind: &ServiceKind) -> &'static str {
-    match kind {
-        ServiceKind::Enabled => "enabled",
-        ServiceKind::Run => "run",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -873,10 +766,11 @@ mod tests {
     }
 
     #[test]
-    fn program_version_flags_are_preserved_after_separator() {
+    fn program_version_flags_are_preserved_after_exec_separator() {
         let cli = Cli::try_parse_from([
             "served",
-            "run",
+            "exec",
+            "--no-new-privileges",
             "--",
             "program",
             "-V",
@@ -887,8 +781,12 @@ mod tests {
         .unwrap();
         assert!(!cli.version);
         assert!(cli.output.is_none());
-        let Some(Command::Run { argv, .. }) = cli.command else {
-            panic!("run expected")
+        let Some(Command::Exec {
+            no_new_privileges: true,
+            argv,
+        }) = cli.command
+        else {
+            panic!("exec expected")
         };
         assert_eq!(argv, ["program", "-V", "--version", "--output", "json"]);
     }
@@ -910,56 +808,15 @@ mod tests {
     }
 
     #[test]
-    fn run_requires_an_argv_and_accepts_full_service_options() {
-        let command = Cli::try_parse_from([
-            "served",
-            "run",
-            "--name",
-            "worker",
-            "--no-tty",
-            "--no-sync-rows-cols",
-            "--allow-new-privileges",
-            "--restart",
-            "on-failure",
-            "--persist-logs",
-            "--log-max-bytes",
-            "1024",
-            "--log-max-files",
-            "4",
-            "--env",
-            "PORT=8080",
-            "--env",
-            "EMPTY=",
-            "--",
-            "printf",
-            "%s",
-            "hello world",
-        ])
-        .expect("parse run");
+    fn removed_run_subcommand_and_enable_workdir_are_rejected() {
+        assert!(Cli::try_parse_from(["served", "run", "--", "true"]).is_err());
+        assert!(Cli::try_parse_from(["served", "enable", "--workdir", "/tmp"]).is_err());
+        let enable = Cli::try_parse_from(["served", "enable", "-f", "service.json5"])
+            .expect("parse enable with file");
         assert!(matches!(
-            command.command,
-            Some(Command::Run {
-                name: Some(name),
-                no_tty: true,
-                no_sync_rows_cols: true,
-                allow_new_privileges: true,
-                restart,
-                persist_logs: true,
-                log_max_bytes: 1024,
-                log_max_files: 4,
-                env,
-                argv,
-                workdir: None,
-            }) if name == "worker"
-                && restart == "on-failure"
-                && env == ["PORT=8080", "EMPTY="]
-                && argv == ["printf", "%s", "hello world"]
+            enable.command,
+            Some(Command::Enable { file: Some(file) }) if file == Path::new("service.json5")
         ));
-        assert!(Cli::try_parse_from(["served", "run"]).is_err());
-        assert!(Cli::try_parse_from(["served", "run", "printf"]).is_err());
-        assert!(
-            Cli::try_parse_from(["served", "run", "--restart", "sometimes", "--", "true"]).is_err()
-        );
 
         let exec = Cli::try_parse_from([
             "served",
@@ -978,20 +835,6 @@ mod tests {
                 argv,
             }) if argv == ["/bin/sh", "-c", "echo -n ok"]
         ));
-    }
-
-    #[test]
-    fn run_environment_values_are_literal_and_last_duplicate_wins() {
-        let environment = parse_environment(vec![
-            "A=first".to_owned(),
-            "A=last=value".to_owned(),
-            "EMPTY=".to_owned(),
-        ])
-        .expect("parse environment");
-        assert_eq!(environment.get("A").map(String::as_str), Some("last=value"));
-        assert_eq!(environment.get("EMPTY").map(String::as_str), Some(""));
-        assert!(parse_environment(vec!["MISSING".to_owned()]).is_err());
-        assert!(parse_environment(vec!["=value".to_owned()]).is_err());
     }
 
     #[test]

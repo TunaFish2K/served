@@ -13,7 +13,7 @@ use served::{
     client,
     manager::SUPERVISOR_RELINQUISH_EXIT_CODE,
     paths::ServedPaths,
-    protocol::{Request, Response, RunSpec, ServiceKind, ServiceState, Target},
+    protocol::{Request, Response, ServiceState, Target},
 };
 use tempfile::{Builder, TempDir};
 use tokio::{
@@ -71,55 +71,32 @@ async fn custom_sources_and_shared_workdirs_survive_recovery() {
     let api = configs.join("api.custom");
     let worker = configs.join("worker.custom");
     write_config(&api, "api", "../project", true);
-    write_config(&worker, "worker", "does-not-exist", false);
+    write_config(&worker, "worker", "../project", false);
     fs::write(configs.join(".served.json5"), "invalid").unwrap();
     fs::write(configs.join(".env.served"), "LOCATION=config").unwrap();
     fs::write(project.join(".env.served"), "LOCATION=wrong").unwrap();
     for args in [
         vec!["enable", "-f", "../configs/api.custom"],
-        vec![
-            "enable",
-            "--file",
-            "../configs/worker.custom",
-            "--workdir",
-            "../project",
-        ],
+        vec!["enable", "--file", "../configs/worker.custom"],
     ] {
         let output = cli(&args, &caller);
         assert!(output.status.success(), "{output:?}");
     }
-    let output = cli(
-        &[
-            "run",
-            "--name",
-            "temporary",
-            "--no-tty",
-            "--workdir",
-            "../project",
-            "--",
-            "sleep",
-            "60",
-        ],
-        &caller,
-    );
-    assert!(output.status.success(), "{output:?}");
     for name in ["api", "worker"] {
         wait_for_output_tail(&paths, name, &format!("{}|config", project.display())).await;
         let registration = paths.registry_dir().join(name);
-        assert!(fs::symlink_metadata(&registration).unwrap().is_file());
-        assert_eq!(
-            fs::metadata(&registration).unwrap().permissions().mode() & 0o777,
-            0o600
+        assert!(
+            fs::symlink_metadata(&registration)
+                .unwrap()
+                .file_type()
+                .is_symlink()
         );
-        let value: serde_json::Value =
-            serde_json::from_slice(&fs::read(registration).unwrap()).unwrap();
         assert_eq!(
-            value["source"]["path"],
-            configs.join(format!("{name}.custom")).to_str().unwrap()
+            fs::read_link(&registration).unwrap(),
+            configs.join(format!("{name}.custom"))
         );
     }
-    wait_for_state(&paths, "temporary", ServiceState::Running).await;
-    let names = ["api", "temporary", "worker"];
+    let names = ["api", "worker"];
     let mut pids = Vec::new();
     for name in names {
         pids.push(service_pid(&paths, name).await);
@@ -128,7 +105,7 @@ async fn custom_sources_and_shared_workdirs_survive_recovery() {
         let output = cli(&[command], &project);
         assert!(!output.status.success(), "{command}: {output:?}");
         assert!(
-            String::from_utf8_lossy(&output.stderr).contains("api, temporary, worker"),
+            String::from_utf8_lossy(&output.stderr).contains("api, worker"),
             "{output:?}"
         );
     }
@@ -172,7 +149,7 @@ async fn custom_sources_and_shared_workdirs_survive_recovery() {
     assert!(cli(&["restart", "api"], &caller).status.success());
     wait_for_output_tail(&paths, "api", &format!("{}|config", next.display())).await;
     assert_ne!(service_pid(&paths, "api").await, pids[0]);
-    assert_eq!(service_pid(&paths, "worker").await, pids[2]);
+    assert_eq!(service_pid(&paths, "worker").await, pids[1]);
     assert!(cli(&["restart", "worker"], &caller).status.success());
     wait_for_output_tail(&paths, "worker", &format!("{}|config", project.display())).await;
 
@@ -187,7 +164,7 @@ async fn custom_sources_and_shared_workdirs_survive_recovery() {
     else {
         panic!("list");
     };
-    assert_eq!(services.len(), 3);
+    assert_eq!(services.len(), 2);
     assert_eq!(
         services
             .iter()
@@ -205,7 +182,7 @@ async fn custom_sources_and_shared_workdirs_survive_recovery() {
 }
 
 #[tokio::test]
-async fn workdir_discovery_and_legacy_sources_remain_distinct() {
+async fn legacy_config_filename_and_cwd_updates_use_directory_symlink() {
     let root = test_root();
     let home = root.path().join("home");
     let project = root.path().join("project");
@@ -254,289 +231,103 @@ async fn workdir_discovery_and_legacy_sources_remain_distinct() {
     assert!(cli(&["restart", "legacy"], root.path()).status.success());
     wait_for_output_tail(&paths, "legacy", project.to_str().unwrap()).await;
     assert!(cli(&["disable", "legacy"], root.path()).status.success());
-
-    // --workdir without --file searches there and persists the override.
-    fs::write(root.path().join(".served.json5"), "invalid").unwrap();
-    fs::write(
-        &config,
-        "{name:'discovered',command:'pwd; exec sleep 60',cwd:'../work',tty:false}",
-    )
-    .unwrap();
-    let output = cli(&["enable", "--workdir", "project"], root.path());
-    assert!(output.status.success(), "{output:?}");
-    wait_for_output_tail(&paths, "discovered", project.to_str().unwrap()).await;
-    assert!(
-        cli(&["restart", "discovered"], root.path())
-            .status
-            .success()
-    );
-    wait_for_output_tail(&paths, "discovered", project.to_str().unwrap()).await;
-    assert!(
-        cli(&["disable", "discovered"], root.path())
-            .status
-            .success()
-    );
-    // run derives its default name from its selected directory and ignores invalid config.
-    fs::write(project.join(".served.json5"), "invalid").unwrap();
-    let output = cli(
-        &[
-            "run",
-            "--workdir",
-            "project",
-            "--no-tty",
-            "--",
-            "sh",
-            "-c",
-            "pwd; exec sleep 60",
-        ],
-        root.path(),
-    );
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(output.stdout, b"project\n");
-    wait_for_output_tail(&paths, "project", project.to_str().unwrap()).await;
     assert!(cli(&["shutdown"], root.path()).status.success());
 }
 
 #[tokio::test]
-async fn run_creates_a_full_temporary_service_without_reading_config_files() {
+async fn legacy_non_symlink_and_run_artifacts_are_warned_and_ignored_without_affecting_valid_services()
+ {
     let root = test_root();
     let home = root.path().join("home");
-    let config_home = home.join(".config");
-    let runtime_dir = home.join(".local/state/served/runtime");
-    let state_home = home.join(".local/state");
-    let service_dir = root.path().join("temporary-project");
-    fs::create_dir_all(&config_home).expect("config home");
-    fs::create_dir_all(&runtime_dir).expect("runtime");
-    fs::create_dir_all(&service_dir).expect("service");
-    fs::write(service_dir.join(".served.json5"), "{ invalid json5\n")
-        .expect("invalid current config");
-    fs::write(service_dir.join(".served.json"), "{ invalid json\n").expect("invalid legacy config");
-    fs::write(service_dir.join(".env.served"), "FROM_FILE=must-not-load\n")
-        .expect("legacy environment");
+    let dir_service = root.path().join("dir-service");
+    let file_service_dir = root.path().join("file-service");
+    let legacy_project = root.path().join("legacy-project");
+    for directory in [&home, &dir_service, &file_service_dir, &legacy_project] {
+        fs::create_dir(directory).unwrap();
+    }
+    let paths = ServedPaths::from_home(&home);
+    fs::create_dir_all(paths.registry_dir()).unwrap();
+    fs::create_dir_all(home.join(".config/served/run")).unwrap();
+    fs::create_dir_all(paths.runner_dir("legacy-transient")).unwrap();
 
-    let paths = ServedPaths {
-        config_home,
-        runtime_dir,
-        state_home,
-    };
+    fs::write(
+        dir_service.join(".served.json5"),
+        "{name:'valid-dir',command:'printf \"dir-ok\\n\"; exec sleep 60',tty:false}",
+    )
+    .unwrap();
+    let explicit_file = file_service_dir.join("worker.json5");
+    fs::write(
+        &explicit_file,
+        "{name:'valid-file',command:'printf \"file-ok\\n\"; exec sleep 60',tty:false}",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&dir_service, paths.registry_dir().join("valid-dir")).unwrap();
+    std::os::unix::fs::symlink(&explicit_file, paths.registry_dir().join("valid-file")).unwrap();
+
+    let legacy_enabled = paths.registry_dir().join("legacy-json");
+    fs::write(
+        &legacy_enabled,
+        r#"{"version":1,"source":{"kind":"directory","path":"/tmp"},"workdir":"/tmp"}"#,
+    )
+    .unwrap();
+    let legacy_run = home.join(".config/served/run/legacy-run.json");
+    fs::write(&legacy_run, r#"{"version":1}"#).unwrap();
+    let legacy_transient = paths.runner_dir("legacy-transient").join("transient.json");
+    fs::write(&legacy_transient, r#"{"version":1}"#).unwrap();
+
+    let daemon_stderr = root.path().join("daemon.stderr");
+    let stderr_file = fs::File::create(&daemon_stderr).unwrap();
     let daemon = Command::new(env!("CARGO_BIN_EXE_served"))
         .arg("daemon")
         .env("HOME", &home)
-        .env("MANAGER_ONLY", "daemon-value")
-        .env("OVERRIDE", "daemon-value")
+        .env("RUST_LOG", "served=warn")
+        .stderr(stderr_file)
         .spawn()
-        .expect("spawn manager");
+        .unwrap();
     let _guard = DaemonGuard(daemon);
     wait_for_path(&paths.socket_path()).await;
 
-    let script = concat!(
-        "test \"$MANAGER_ONLY\" = daemon-value && ",
-        "test \"$OVERRIDE\" = cli-value && ",
-        "test -z \"${FROM_FILE+x}\" && ",
-        "printf 'temporary-ready\\n'; sleep 60"
-    );
-    let run = Command::new(env!("CARGO_BIN_EXE_served"))
-        .args([
-            "run",
-            "--name",
-            "temporary",
-            "--no-tty",
-            "--no-sync-rows-cols",
-            "--persist-logs",
-            "--log-max-bytes",
-            "4096",
-            "--log-max-files",
-            "2",
-            "--env",
-            "OVERRIDE=cli-value",
-            "--",
-            "sh",
-            "-c",
-            script,
-        ])
-        .current_dir(&service_dir)
-        .env("HOME", &home)
-        .env("MANAGER_ONLY", "client-value")
-        .output()
-        .expect("run temporary service");
-    assert!(run.status.success(), "run failed: {run:?}");
-    assert_eq!(run.stdout, b"temporary\n");
-    wait_for_state(&paths, "temporary", ServiceState::Running).await;
-    wait_for_output_tail(&paths, "temporary", "temporary-ready").await;
-    let original_pid = service_pid(&paths, "temporary").await;
+    wait_for_output_tail(&paths, "valid-dir", "dir-ok").await;
+    wait_for_output_tail(&paths, "valid-file", "file-ok").await;
 
-    let handoff = Command::new(env!("CARGO_BIN_EXE_served"))
-        .args(["daemon", "--handoff"])
-        .env("HOME", &home)
-        .output()
-        .expect("handoff temporary service manager");
-    assert!(handoff.status.success(), "handoff failed: {handoff:?}");
-    wait_for_state(&paths, "temporary", ServiceState::Running).await;
-    assert_eq!(service_pid(&paths, "temporary").await, original_pid);
-
-    let Response::Services { services } = client::request(&paths, Request::List)
-        .await
-        .expect("list services")
+    let Response::Services { services } = client::request(&paths, Request::List).await.unwrap()
     else {
-        panic!("unexpected list response");
+        panic!("list");
     };
-    let temporary = services
-        .iter()
-        .find(|service| service.name == "temporary")
-        .expect("temporary service");
-    assert_eq!(temporary.kind, ServiceKind::Run);
-    assert!(!temporary.tty);
-    assert!(temporary.persist_logs);
-    assert_eq!(temporary.restart, "never");
-    assert!(!paths.registry_dir().join("temporary").exists());
-    assert_eq!(
-        fs::metadata(paths.run_definition("temporary"))
-            .expect("transient definition")
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600
-    );
+    let names: Vec<_> = services.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, vec!["valid-dir", "valid-file"]);
 
-    let mut session = client::attach(&paths, "temporary".to_owned())
-        .await
-        .expect("attach temporary service");
-    let output = read_until(&mut session.stream, b"temporary-ready").await;
-    assert!(
-        output
-            .windows(15)
-            .any(|window| window == b"temporary-ready")
-    );
-    drop(session);
-    assert!(
-        history_records(&paths, "temporary")
-            .await
-            .iter()
-            .any(|record| record.current && record.persisted)
-    );
+    // Legacy files are retained untouched on disk and warnings are logged.
+    assert!(legacy_enabled.is_file());
+    assert!(legacy_run.is_file());
+    assert!(legacy_transient.is_file());
 
+    let logs = fs::read_to_string(&daemon_stderr).unwrap();
+    assert!(logs.contains("legacy non-symlink"), "{logs}");
+    assert!(logs.contains("`served run` has been removed"), "{logs}");
+
+    // Trying to enable a service colliding with a legacy non-symlink entry reports a clear hint.
+    fs::write(
+        legacy_project.join(".served.json5"),
+        "{name:'legacy-json',command:'exec sleep 60',tty:false}",
+    )
+    .unwrap();
     let collision = Command::new(env!("CARGO_BIN_EXE_served"))
-        .args(["run", "--name", "other", "--", "true"])
-        .current_dir(&service_dir)
+        .arg("enable")
+        .current_dir(&legacy_project)
         .env("HOME", &home)
         .output()
-        .expect("run service in shared directory");
-    assert!(
-        collision.status.success(),
-        "shared directory: {collision:?}"
-    );
-    client::expect_ok(
-        &paths,
-        Request::Disable {
-            target: Target::Name("other".to_owned()),
-        },
-    )
-    .await
-    .expect("disable shared service");
-
-    let other_dir = root.path().join("other-project");
-    fs::create_dir(&other_dir).expect("other service directory");
-    let name_collision = Command::new(env!("CARGO_BIN_EXE_served"))
-        .args(["run", "--name", "temporary", "--", "true"])
-        .current_dir(&other_dir)
-        .env("HOME", &home)
-        .output()
-        .expect("run name collision");
-    assert!(!name_collision.status.success());
-    assert!(String::from_utf8_lossy(&name_collision.stderr).contains("already managed"));
-
-    let restart = Command::new(env!("CARGO_BIN_EXE_served"))
-        .arg("restart")
-        .current_dir(&service_dir)
-        .env("HOME", &home)
-        .output()
-        .expect("restart temporary service by directory");
-    assert!(restart.status.success(), "restart failed: {restart:?}");
-    wait_for_state(&paths, "temporary", ServiceState::Running).await;
-    let restarted_pid = service_pid(&paths, "temporary").await;
-    assert_ne!(restarted_pid, original_pid);
-
-    let disable = Command::new(env!("CARGO_BIN_EXE_served"))
-        .arg("disable")
-        .current_dir(&service_dir)
-        .env("HOME", &home)
-        .output()
-        .expect("disable temporary service by directory");
-    assert!(disable.status.success(), "disable failed: {disable:?}");
-    wait_for_process_exit(restarted_pid).await;
-    assert!(!paths.run_definition("temporary").exists());
-    assert!(paths.logs_dir().join("temporary").exists());
-}
-
-#[tokio::test]
-async fn manager_crash_preserves_a_temporary_service_for_adoption() {
-    let root = test_root();
-    let home = root.path().join("home");
-    let config_home = home.join(".config");
-    let runtime_dir = home.join(".local/state/served/runtime");
-    let state_home = home.join(".local/state");
-    let service_dir = root.path().join("temporary-adoption");
-    fs::create_dir_all(&config_home).expect("config home");
-    fs::create_dir_all(&runtime_dir).expect("runtime");
-    fs::create_dir_all(&service_dir).expect("service");
-    let paths = ServedPaths {
-        config_home,
-        runtime_dir,
-        state_home,
-    };
-
-    let mut first = Command::new(env!("CARGO_BIN_EXE_served"))
-        .arg("daemon")
-        .env("HOME", &home)
-        .spawn()
-        .expect("spawn first manager");
-    wait_for_path(&paths.socket_path()).await;
-    client::expect_ok(
-        &paths,
-        Request::Run {
-            spec: RunSpec {
-                directory: service_dir.display().to_string(),
-                name: "temporary-adoption".to_owned(),
-                argv: vec!["sleep".to_owned(), "60".to_owned()],
-                tty: false,
-                sync_rows_cols: true,
-                no_new_privileges: true,
-                restart: "never".to_owned(),
-                persist_logs: false,
-                log_max_bytes: 1024,
-                log_max_files: 3,
-                env: Default::default(),
-            },
-        },
-    )
-    .await
-    .expect("run temporary service");
-    wait_for_state(&paths, "temporary-adoption", ServiceState::Running).await;
-    let pid = service_pid(&paths, "temporary-adoption").await;
-
-    first.kill().expect("kill first manager");
-    first.wait().expect("reap first manager");
-    assert!(process_exists(pid));
-    assert!(paths.run_definition("temporary-adoption").exists());
-
-    let replacement = Command::new(env!("CARGO_BIN_EXE_served"))
-        .arg("daemon")
-        .env("HOME", &home)
-        .spawn()
-        .expect("spawn replacement manager");
-    let _guard = DaemonGuard(replacement);
-    wait_for_path(&paths.socket_path()).await;
-    wait_for_state(&paths, "temporary-adoption", ServiceState::Running).await;
-    assert_eq!(service_pid(&paths, "temporary-adoption").await, pid);
+        .unwrap();
+    assert!(!collision.status.success());
+    let stderr = String::from_utf8_lossy(&collision.stderr);
+    assert!(stderr.contains("legacy non-symlink entry"), "{stderr}");
 
     let shutdown = Command::new(env!("CARGO_BIN_EXE_served"))
         .arg("shutdown")
         .env("HOME", &home)
         .output()
-        .expect("shutdown replacement manager");
-    assert!(shutdown.status.success(), "shutdown failed: {shutdown:?}");
-    wait_for_process_exit(pid).await;
-    assert!(paths.run_definition("temporary-adoption").exists());
+        .unwrap();
+    assert!(shutdown.status.success(), "{shutdown:?}");
 }
 
 #[tokio::test]
@@ -580,7 +371,6 @@ async fn enable_restart_and_disable_a_pipe_service() {
         &paths,
         Request::Enable {
             file: None,
-            workdir: None,
             directory: service_dir.display().to_string(),
         },
     )
@@ -606,7 +396,6 @@ async fn enable_restart_and_disable_a_pipe_service() {
         &paths,
         Request::Enable {
             file: None,
-            workdir: None,
             directory: duplicate_dir.display().to_string(),
         },
     )
@@ -721,7 +510,6 @@ async fn persistent_and_memory_history_survive_service_restarts() {
             &paths,
             Request::Enable {
                 file: None,
-                workdir: None,
                 directory: directory.display().to_string(),
             },
         )
@@ -904,7 +692,6 @@ async fn crash_loop_attach_reports_only_a_persisted_latest_log() {
             &paths,
             Request::Enable {
                 file: None,
-                workdir: None,
                 directory: directory.display().to_string(),
             },
         )
@@ -997,7 +784,6 @@ async fn pty_service_accepts_one_attach_session() {
         &paths,
         Request::Enable {
             file: None,
-            workdir: None,
             directory: service_dir.display().to_string(),
         },
     )
@@ -1079,7 +865,6 @@ async fn pipe_service_supports_multiple_readonly_attach_sessions() {
         &paths,
         Request::Enable {
             file: None,
-            workdir: None,
             directory: service_dir.display().to_string(),
         },
     )
@@ -1200,7 +985,6 @@ async fn process_group_stops_pipe_descendants() {
         &paths,
         Request::Enable {
             file: None,
-            workdir: None,
             directory: service_dir.display().to_string(),
         },
     )
@@ -1266,7 +1050,6 @@ async fn process_group_stops_pty_descendants() {
         &paths,
         Request::Enable {
             file: None,
-            workdir: None,
             directory: service_dir.display().to_string(),
         },
     )
@@ -1332,7 +1115,6 @@ async fn bounded_output_keeps_disable_responsive() {
         &paths,
         Request::Enable {
             file: None,
-            workdir: None,
             directory: service_dir.display().to_string(),
         },
     )
@@ -1454,7 +1236,6 @@ async fn manager_crash_keeps_runner_and_service_alive_for_adoption() {
         &paths,
         Request::Enable {
             file: None,
-            workdir: None,
             directory: service_dir.display().to_string(),
         },
     )
@@ -1538,7 +1319,6 @@ async fn shutdown_stops_runners_after_manager_crash() {
         &paths,
         Request::Enable {
             file: None,
-            workdir: None,
             directory: service_dir.display().to_string(),
         },
     )
@@ -1606,7 +1386,6 @@ async fn manager_handoff_preserves_service_and_shutdown_stops_runners() {
         &paths,
         Request::Enable {
             file: None,
-            workdir: None,
             directory: service_dir.display().to_string(),
         },
     )
@@ -1679,7 +1458,6 @@ async fn manager_relinquish_preserves_runner_for_a_new_supervisor() {
         &paths,
         Request::Enable {
             file: None,
-            workdir: None,
             directory: service_dir.display().to_string(),
         },
     )
@@ -1761,7 +1539,6 @@ async fn direct_attach_supports_name_and_current_directory() {
         &paths,
         Request::Enable {
             file: None,
-            workdir: None,
             directory: service_dir.display().to_string(),
         },
     )
@@ -2232,28 +2009,6 @@ async fn start_stop_preserve_registration_history_and_reload_only_when_stopped()
         wait_for_state(&h.paths, "api", ServiceState::Running).await;
         h.ok(&["disable"]);
         assert!(!h.cli(&["start", "api"]).status.success());
-        fs::write(h.directory.join(".served.json5"), "invalid JSON5").unwrap();
-        let mut args = vec!["run", "--name", "temporary", "--env", "SAVED=original"];
-        if !tty {
-            args.push("--no-tty");
-        }
-        args.extend(["--", "sh", "-c", "printf '%s\\n' \"$SAVED\"; exec sleep 60"]);
-        h.ok(&args);
-        wait_for_output_tail(&h.paths, "temporary", "original").await;
-        let temporary = h.status("temporary").await;
-        h.ok(&["stop", "temporary"]);
-        h.assert_stopped("temporary").await;
-        assert!(h.paths.run_definition("temporary").exists());
-        assert!(
-            read_history(&h.paths, "temporary", "latest", 1024)
-                .await
-                .contains("original")
-        );
-        h.ok(&["start", "temporary"]);
-        wait_for_output_tail(&h.paths, "temporary", "original").await;
-        let restarted = h.status("temporary").await;
-        assert_eq!(temporary.runner_pid, restarted.runner_pid);
-        assert_ne!(temporary.pid, restarted.pid);
         h.shutdown().await;
     }
 }
@@ -2264,39 +2019,35 @@ async fn stopped_services_survive_adoption_and_all_services_return_after_shutdow
     h.config(false, "printf 'kept-history\\n'; exec sleep 60", "always");
     h.ok(&["enable"]);
     wait_for_output_tail(&h.paths, "api", "kept-history").await;
-    h.ok(&[
-        "run",
-        "--name",
-        "temporary",
-        "--env",
-        "SAVED=original",
-        "--",
-        "sh",
-        "-c",
-        "printf '%s\\n' \"$SAVED\"; exec sleep 60",
-    ]);
-    wait_for_output_tail(&h.paths, "temporary", "original").await;
+    let worker_config = h.directory.join("worker.json5");
+    fs::write(
+        &worker_config,
+        r#"{name:'worker',command:"printf '%s\\n' \"$SAVED\"; exec sleep 60",tty:false,restart:'always',env:{SAVED:'original'}}"#,
+    )
+    .unwrap();
+    h.ok(&["enable", "-f", "worker.json5"]);
+    wait_for_output_tail(&h.paths, "worker", "original").await;
     assert!(!h.cli(&["stop"]).status.success()); // Shared workdir requires an explicit name.
     assert!(!h.cli(&["start"]).status.success());
-    for name in ["api", "temporary"] {
+    for name in ["api", "worker"] {
         h.ok(&["stop", name]);
     }
     let enabled_runner = h.status("api").await.runner_pid;
-    let temporary_runner = h.status("temporary").await.runner_pid;
+    let worker_runner = h.status("worker").await.runner_pid;
     // A broken edited configuration must not prevent adopting a manually stopped runner.
     fs::write(h.directory.join(".served.json5"), "invalid JSON5").unwrap();
     h.ok(&["daemon", "--handoff"]);
-    for name in ["api", "temporary"] {
+    for name in ["api", "worker"] {
         h.assert_stopped(name).await;
     }
     h.daemon.0.kill().unwrap();
     h.daemon.0.wait().unwrap();
     h.daemon = DaemonGuard(LifecycleHarness::spawn(&h.home));
-    for name in ["api", "temporary"] {
+    for name in ["api", "worker"] {
         h.assert_stopped(name).await;
     }
     assert_eq!(h.status("api").await.runner_pid, enabled_runner);
-    assert_eq!(h.status("temporary").await.runner_pid, temporary_runner);
+    assert_eq!(h.status("worker").await.runner_pid, worker_runner);
     assert!(
         read_history(&h.paths, "api", "latest", 1024)
             .await
@@ -2305,12 +2056,12 @@ async fn stopped_services_survive_adoption_and_all_services_return_after_shutdow
     h.ok(&["daemon", "--relinquish"]);
     h.daemon.0.wait().unwrap();
     h.daemon = DaemonGuard(LifecycleHarness::spawn(&h.home));
-    for name in ["api", "temporary"] {
+    for name in ["api", "worker"] {
         h.assert_stopped(name).await;
     }
-    h.ok(&["start", "temporary"]);
-    wait_for_output_tail(&h.paths, "temporary", "original").await;
-    h.ok(&["stop", "temporary"]);
+    h.ok(&["start", "worker"]);
+    wait_for_output_tail(&h.paths, "worker", "original").await;
+    h.ok(&["stop", "worker"]);
     h.config(false, "exec sleep 60", "always");
     h.shutdown().await;
     h.daemon = DaemonGuard(LifecycleHarness::spawn(&h.home));
@@ -2321,8 +2072,8 @@ async fn stopped_services_survive_adoption_and_all_services_return_after_shutdow
     };
     assert_eq!(services.len(), 2);
     assert_eq!(services[0].name, "api");
-    assert_eq!(services[1].name, "temporary");
-    wait_for_output_tail(&h.paths, "temporary", "original").await;
+    assert_eq!(services[1].name, "worker");
+    wait_for_output_tail(&h.paths, "worker", "original").await;
     h.shutdown().await;
 }
 
@@ -2391,24 +2142,20 @@ async fn handoff_reaps_stopped_runners_and_preserves_manual_stop() {
     let mut h = LifecycleHarness::new().await;
     h.config(false, "exec sleep 60", "always");
     h.ok(&["enable"]);
-    h.ok(&[
-        "run",
-        "--name",
-        "temporary",
-        "--restart",
-        "always",
-        "--",
-        "sleep",
-        "60",
-    ]);
+    fs::write(
+        h.directory.join("worker.json5"),
+        "{name:'worker',command:'exec sleep 60',tty:false,restart:'always'}",
+    )
+    .unwrap();
+    h.ok(&["enable", "-f", "worker.json5"]);
     let mut old_runners = Vec::new();
-    for name in ["api", "temporary"] {
+    for name in ["api", "worker"] {
         wait_for_state(&h.paths, name, ServiceState::Running).await;
         h.ok(&["stop", name]);
         old_runners.push(h.status(name).await.runner_pid);
     }
     h.ok(&["daemon", "--handoff"]);
-    for name in ["api", "temporary"] {
+    for name in ["api", "worker"] {
         h.assert_stopped(name).await;
     }
     for old in &old_runners {
@@ -2418,7 +2165,7 @@ async fn handoff_reaps_stopped_runners_and_preserves_manual_stop() {
         )
         .unwrap();
     }
-    for (name, old) in ["api", "temporary"].into_iter().zip(old_runners) {
+    for (name, old) in ["api", "worker"].into_iter().zip(old_runners) {
         timeout(Duration::from_secs(5), async {
             loop {
                 if let Ok(served::runner_protocol::RunnerResponse::Status { status }) =
@@ -2448,7 +2195,7 @@ async fn handoff_reaps_stopped_runners_and_preserves_manual_stop() {
     }
     // A second handoff must also reap orderly exits whose metadata was removed.
     h.ok(&["daemon", "--handoff"]);
-    for name in ["api", "temporary"] {
+    for name in ["api", "worker"] {
         let runner = h.status(name).await.runner_pid;
         h.ok(&["disable", name]);
         wait_for_reaped_pid(runner).await;
@@ -2675,7 +2422,7 @@ async fn json_cli_manages_services_and_enumerates_history_without_prompts() {
     fn value(output: std::process::Output) -> serde_json::Value {
         assert!(output.status.success(), "{output:?}");
         let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(value["schema_version"], 2);
+        assert_eq!(value["schema_version"], 3);
         assert_eq!(value["ok"], true);
         value["data"].clone()
     }
@@ -2684,23 +2431,19 @@ async fn json_cli_manages_services_and_enumerates_history_without_prompts() {
         value(h.cli(&["list", "--output=json"]))["services"],
         serde_json::json!([])
     );
-    let data = value(h.cli(&[
-        "--output",
-        "json",
-        "run",
-        "--name",
-        "wrapper-api",
-        "--no-tty",
-        "--",
-        "sh",
-        "-c",
-        "printf '你好 hello\\n'; exec sleep 60",
-    ]));
-    assert_eq!(data["name"], "wrapper-api");
+    fs::write(
+        h.directory.join("wrapper.json5"),
+        r#"{name:'wrapper-api',command:"printf '你好 hello\\n'; exec sleep 60",tty:false,restart:'never',persist_logs:false}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        value(h.cli(&["--output", "json", "enable", "-f", "wrapper.json5"])),
+        serde_json::json!({})
+    );
     wait_for_output_tail(&h.paths, "wrapper-api", "hello").await;
     let list = value(h.cli(&["list", "--output=json"]));
     assert_eq!(list["services"][0]["name"], "wrapper-api");
-    assert_eq!(list["services"][0]["kind"], "run");
+    assert!(list["services"][0].get("kind").is_none());
     assert_eq!(list["services"][0]["state"], "running");
     let records = value(h.cli(&["history", "wrapper-api", "--list", "--output=json"]));
     assert_eq!(records["service"], "wrapper-api");
@@ -2739,203 +2482,6 @@ async fn json_cli_manages_services_and_enumerates_history_without_prompts() {
     h.shutdown().await;
 }
 
-#[tokio::test]
-async fn run_cold_start_preserves_definition_and_disable_prevents_recovery() {
-    for tty in [false, true] {
-        let mut h = LifecycleHarness::new().await;
-        let mut args = vec![
-            "run",
-            "--name",
-            "temporary",
-            "--env",
-            "SAVED=original",
-            "--persist-logs",
-        ];
-        if !tty {
-            args.push("--no-tty");
-        }
-        args.extend([
-            "--",
-            "sh",
-            "-c",
-            "printf '<%s>|<%s>\\n' \"$SAVED\" \"$1\"; exec sleep 60",
-            "sh",
-            "a b'$HOME",
-        ]);
-        h.ok(&args);
-        wait_for_output_tail(&h.paths, "temporary", "<original>|<a b'$HOME>").await;
-        let previous = h.status("temporary").await;
-        assert_eq!(previous.restart, "never");
-        let definition = fs::read(h.paths.run_definition("temporary")).unwrap();
-        // Lose both manager and runner; no graceful shutdown can preserve in-memory state.
-        h.daemon.0.kill().unwrap();
-        h.daemon.0.wait().unwrap();
-        nix::sys::signal::kill(
-            nix::unistd::Pid::from_raw(previous.runner_pid as i32),
-            nix::sys::signal::Signal::SIGKILL,
-        )
-        .unwrap();
-        nix::sys::signal::killpg(
-            nix::unistd::Pid::from_raw(previous.pid.unwrap() as i32),
-            nix::sys::signal::Signal::SIGKILL,
-        )
-        .unwrap();
-        wait_for_process_exit(previous.runner_pid).await;
-        wait_for_process_exit(previous.pid.unwrap()).await;
-        fs::write(h.directory.join(".served.json5"), "invalid").unwrap();
-        h.daemon = DaemonGuard(LifecycleHarness::spawn(&h.home));
-        wait_for_output_tail(&h.paths, "temporary", "<original>|<a b'$HOME>").await;
-        let restored = h.status("temporary").await;
-        assert_ne!(restored.runner_pid, previous.runner_pid);
-        assert_eq!(restored.spec, previous.spec);
-        assert_eq!(
-            fs::read(h.paths.run_definition("temporary")).unwrap(),
-            definition
-        );
-        assert!(h.paths.logs_dir().join("temporary/latest.log").exists());
-        // Fallback shutdown (manager unavailable) also keeps persistent registrations.
-        h.daemon.0.kill().unwrap();
-        h.daemon.0.wait().unwrap();
-        h.ok(&["shutdown"]);
-        assert_eq!(
-            fs::read(h.paths.run_definition("temporary")).unwrap(),
-            definition
-        );
-        h.daemon = DaemonGuard(LifecycleHarness::spawn(&h.home));
-        wait_for_state(&h.paths, "temporary", ServiceState::Running).await;
-        h.ok(&["disable", "temporary"]);
-        assert!(!h.paths.run_definition("temporary").exists());
-        h.shutdown().await;
-        h.daemon = DaemonGuard(LifecycleHarness::spawn(&h.home));
-        wait_for_path(&h.paths.socket_path()).await;
-        let Response::Services { services } =
-            client::request(&h.paths, Request::List).await.unwrap()
-        else {
-            panic!("list")
-        };
-        assert!(services.is_empty());
-        h.shutdown().await;
-    }
-}
-
-#[tokio::test]
-async fn legacy_run_migration_preserves_pid_and_retries_failed_publication() {
-    let mut h = LifecycleHarness::new().await;
-    h.ok(&[
-        "run",
-        "--name",
-        "temporary",
-        "--no-tty",
-        "--",
-        "sleep",
-        "60",
-    ]);
-    wait_for_state(&h.paths, "temporary", ServiceState::Running).await;
-    let pid = service_pid(&h.paths, "temporary").await;
-    let record = fs::read(h.paths.run_definition("temporary")).unwrap();
-    h.ok(&["daemon", "--relinquish"]);
-    h.daemon.0.wait().unwrap();
-    fs::write(h.paths.transient_definition("temporary"), &record).unwrap();
-    fs::remove_file(h.paths.run_definition("temporary")).unwrap();
-    fs::remove_dir(h.paths.run_registry_dir()).unwrap();
-    fs::write(h.paths.run_registry_dir(), "blocks publication").unwrap();
-    h.daemon = DaemonGuard(LifecycleHarness::spawn(&h.home));
-    wait_for_state(&h.paths, "temporary", ServiceState::Running).await;
-    assert_eq!(service_pid(&h.paths, "temporary").await, pid);
-    assert!(h.paths.transient_definition("temporary").exists());
-    fs::remove_file(h.paths.run_registry_dir()).unwrap();
-    h.ok(&["daemon", "--handoff"]);
-    assert_eq!(service_pid(&h.paths, "temporary").await, pid);
-    assert_eq!(
-        fs::read(h.paths.run_definition("temporary")).unwrap(),
-        record
-    );
-    assert!(!h.paths.transient_definition("temporary").exists());
-    // Simulate interruption after publication but before removal of the legacy record.
-    fs::write(h.paths.transient_definition("temporary"), &record).unwrap();
-    h.ok(&["daemon", "--handoff"]);
-    assert_eq!(service_pid(&h.paths, "temporary").await, pid);
-    assert!(!h.paths.transient_definition("temporary").exists());
-    h.shutdown().await;
-    // A legacy record without its runner must never become a new persistent registration.
-    fs::remove_file(h.paths.run_definition("temporary")).unwrap();
-    fs::create_dir_all(h.paths.runner_dir("temporary")).unwrap();
-    fs::write(h.paths.transient_definition("temporary"), record).unwrap();
-    h.daemon = DaemonGuard(LifecycleHarness::spawn(&h.home));
-    wait_for_path(&h.paths.socket_path()).await;
-    assert!(!h.paths.run_definition("temporary").exists());
-    let Response::Services { services } = client::request(&h.paths, Request::List).await.unwrap()
-    else {
-        panic!("list")
-    };
-    assert!(services.is_empty());
-    h.shutdown().await;
-}
-
-#[tokio::test]
-async fn run_missing_directory_retains_registration_and_reserves_name() {
-    let mut h = LifecycleHarness::new().await;
-    h.ok(&[
-        "run",
-        "--name",
-        "temporary",
-        "--no-tty",
-        "--",
-        "sleep",
-        "60",
-    ]);
-    wait_for_state(&h.paths, "temporary", ServiceState::Running).await;
-    let record = fs::read(h.paths.run_definition("temporary")).unwrap();
-    h.shutdown().await;
-    fs::remove_dir(&h.directory).unwrap();
-    h.daemon = DaemonGuard(LifecycleHarness::spawn(&h.home));
-    wait_for_path(&h.paths.socket_path()).await;
-    assert_eq!(
-        fs::read(h.paths.run_definition("temporary")).unwrap(),
-        record
-    );
-    fs::create_dir(&h.directory).unwrap();
-    assert!(
-        !h.cli(&["run", "--name", "temporary", "--", "true"])
-            .status
-            .success()
-    );
-    fs::write(
-        h.directory.join(".served.json5"),
-        r#"{name:'temporary',command:'true'}"#,
-    )
-    .unwrap();
-    assert!(!h.cli(&["enable"]).status.success());
-    h.ok(&["daemon", "--handoff"]);
-    wait_for_state(&h.paths, "temporary", ServiceState::Running).await;
-    h.shutdown().await;
-}
-
-#[tokio::test]
-async fn failed_run_creation_rolls_back_registration_without_launching() {
-    let mut h = LifecycleHarness::new().await;
-    fs::write(h.paths.run_registry_dir(), "blocks registration").unwrap();
-    assert!(
-        !h.cli(&["run", "--name", "blocked", "--", "sleep", "60"])
-            .status
-            .success()
-    );
-    assert!(!h.paths.runner_dir("blocked").exists());
-    fs::remove_file(h.paths.run_registry_dir()).unwrap();
-    fs::write(h.paths.runner_dir("blocked"), "blocks runner creation").unwrap();
-    assert!(
-        !h.cli(&["run", "--name", "blocked", "--", "sleep", "60"])
-            .status
-            .success()
-    );
-    assert!(!h.paths.run_definition("blocked").exists());
-    fs::remove_file(h.paths.runner_dir("blocked")).unwrap();
-    h.ok(&["run", "--name", "blocked", "--", "sleep", "60"]);
-    wait_for_state(&h.paths, "blocked", ServiceState::Running).await;
-    h.ok(&["disable", "blocked"]);
-    h.shutdown().await;
-}
-
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn no_new_privileges_defaults_true_and_allows_per_service_opt_out() {
@@ -2964,30 +2510,5 @@ async fn no_new_privileges_defaults_true_and_allows_per_service_opt_out() {
         wait_for_output_tail(&h.paths, name, "NoNewPrivs:\t0").await;
         h.ok(&["disable", name]);
     }
-
-    h.ok(&[
-        "run",
-        "--name",
-        "run-default",
-        "--no-tty",
-        "--",
-        "sh",
-        "-c",
-        "grep ^NoNewPrivs: /proc/self/status; exec sleep 60",
-    ]);
-    wait_for_output_tail(&h.paths, "run-default", "NoNewPrivs:\t1").await;
-
-    h.ok(&[
-        "run",
-        "--name",
-        "run-allow",
-        "--no-tty",
-        "--allow-new-privileges",
-        "--",
-        "sh",
-        "-c",
-        "grep ^NoNewPrivs: /proc/self/status; exec sleep 60",
-    ]);
-    wait_for_output_tail(&h.paths, "run-allow", "NoNewPrivs:\t0").await;
     h.shutdown().await;
 }

@@ -161,6 +161,78 @@ warn_about_custom_xdg() {
     ((warned == 0)) || printf 'warning: custom XDG data is left in place; move it manually if needed\n' >&2
 }
 
+collect_legacy_registrations_for_home() {
+    local target_home="$1"
+    local entry
+    local enabled_dir="$target_home/.config/served/enabled"
+    local run_dir="$target_home/.config/served/run"
+    local runners_dir="$target_home/.local/state/served/runtime/runners"
+
+    if [[ -d "$enabled_dir" ]]; then
+        for entry in "$enabled_dir"/* "$enabled_dir"/.[!.]* "$enabled_dir"/..?*; do
+            path_exists "$entry" || continue
+            [[ -L "$entry" ]] && continue
+            legacy_registrations+=("non-symlink enabled entry: $entry")
+        done
+    fi
+    if [[ -d "$run_dir" ]]; then
+        for entry in "$run_dir"/*; do
+            path_exists "$entry" || continue
+            legacy_registrations+=("legacy run definition: $entry")
+        done
+    fi
+    if [[ -d "$runners_dir" ]]; then
+        for entry in "$runners_dir"/*/transient.json; do
+            path_exists "$entry" || continue
+            legacy_registrations+=("legacy transient run definition: $entry")
+        done
+    fi
+}
+
+warn_about_legacy_registrations() {
+    local -a legacy_registrations=()
+    local -A seen_homes=()
+    local unit
+    local instance_user
+    local instance_home
+    local item
+
+    seen_homes["$user_home"]=1
+    collect_legacy_registrations_for_home "$user_home"
+    for unit in "${active_instances[@]}"; do
+        [[ "$unit" == served@*.service ]] || continue
+        instance_user="${unit#served@}"
+        instance_user="${instance_user%.service}"
+        [[ -n "$instance_user" ]] || continue
+        instance_home="$(getent passwd "$instance_user" | awk -F: 'NR == 1 { print $6; exit }' 2>/dev/null || true)"
+        [[ -n "$instance_home" && "$instance_home" = /* && -d "$instance_home" ]] || continue
+        [[ -n "${seen_homes[$instance_home]:-}" ]] && continue
+        seen_homes["$instance_home"]=1
+        collect_legacy_registrations_for_home "$instance_home"
+    done
+
+    ((${#legacy_registrations[@]})) || return 0
+    {
+        printf '\n========================================================================\n'
+        printf 'IMPORTANT: Legacy served registrations detected (ignored by this version)\n'
+        printf '========================================================================\n'
+        printf 'This release removes "served run" and "served enable --workdir".\n'
+        printf 'The enabled registry (%s/.config/served/enabled/) now accepts symlinks\n' "\$HOME"
+        printf 'only; working directories must be set via "cwd" inside each config file.\n\n'
+        printf 'The following legacy records are IGNORED (left untouched on disk;\n'
+        printf 'valid symlinked services are unaffected):\n'
+        for item in "${legacy_registrations[@]}"; do
+            printf '  - %s\n' "$item"
+        done
+        printf '\nMigration steps:\n'
+        printf '  1. Non-symlink entries in enabled/: put "cwd" in your .served.json5,\n'
+        printf '     remove the legacy file, and run "served enable [-f <path>]".\n'
+        printf '  2. Legacy run/ or transient.json records: create a .served.json5\n'
+        printf '     configuration file and register it with "served enable".\n'
+        printf '========================================================================\n\n'
+    } >&2
+}
+
 record_unit_state() {
     local unit="$1"
     local active_var="$2"
@@ -497,8 +569,10 @@ if ((had_binary && had_template && legacy_system_present == 0 && legacy_user_pre
     if ((instance_enabled == 0)); then
         printf 'enable it at boot with: sudo systemctl enable %s\n' "$instance_name"
     fi
+    warn_about_legacy_registrations
     exit 0
 fi
+warn_about_legacy_registrations
 if ((shared_upgrade || legacy_system_present || legacy_user_present)); then
     require_interactive "served installation or migration"
     if confirm_yes "Install the shared served binary and systemd template for ${user_name}?"; then
@@ -532,4 +606,5 @@ fi
 if ((target_enabled == 0)); then
     printf 'enable it at boot with: sudo systemctl enable %s\n' "$instance_name"
 fi
+warn_about_legacy_registrations
 printf 'served installed at %s\n' "$binary_target"

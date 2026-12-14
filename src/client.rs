@@ -150,14 +150,13 @@ pub async fn expect_ok(paths: &ServedPaths, command: Request) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{ServiceKind, ServiceState};
+    use crate::protocol::ServiceState;
 
     fn service(directory: &str, name: &str) -> ServiceInfo {
         ServiceInfo {
             config_file: None,
             name: name.to_owned(),
             directory: directory.to_owned(),
-            kind: ServiceKind::Enabled,
             state: ServiceState::Running,
             pid: Some(42),
             tty: true,

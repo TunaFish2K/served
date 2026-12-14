@@ -28,9 +28,8 @@ served 不是容器运行时，也不提供任意 root 服务管理、容器隔�
   `io.github.tunafish2k.served.<uid>`，开机后以目标安装用户身份运行 manager。
 - 统一在线脚本检测 Linux/macOS 与 amd64/arm64，下载最新稳定 full 包和 SHA-256 sidecar，
   校验后安装。重复运行同一命令执行升级。
-- 持久启用服务必须先有有效的 JSON5 配置和工作目录，再运行 `served enable`。配置可以
+- 受管服务必须先有有效的 JSON5 配置和工作目录，再运行 `served enable`。配置可以
   使用默认文件名，也可以通过 `-f/--file` 显式指定。
-- 用户可以用 `served run -- <program> [args...]` 创建 run 服务。run 服务不要求项目配置文件。
 - `served enable` 启用项目服务并立即启动它。它不上传代码，也不执行构建。
 - 项目文件或配置更新后，使用 `served restart` 应用变化。
 - 服务异常时，使用 `served attach`、`served history` 或持久化日志排查。
@@ -38,29 +37,28 @@ served 不是容器运行时，也不提供任意 root 服务管理、容器隔�
 ## 核心模型
 
 - 一个配置文件定义一个服务。服务名全局唯一，多个服务可以共用工作目录。
-- 受管服务分为 `enabled` 和 `run`。已启用服务由服务配置文件和启用记录定义。
-  run 服务由 `served run` 的命令行参数定义。
-- 已启用服务的配置来源是目录内自动查找，或显式指定的 JSON5 文件；配置位置与进程
-  工作目录独立。run 服务忽略配置文件。
+- 所有受管服务均由配置文件定义，并通过 `$HOME/.config/served/enabled/<name>` 下的纯软链接注册。
+- 配置来源可以是目录内自动查找（默认 `.served.json5` 或兼容 `.served.json`），也可以是通过
+  `-f/--file` 显式指定的 JSON5 文件；配置位置与进程工作目录独立。
 - 服务定义可以用 `env` 对象设置服务专用的字面量环境变量。
 - 配置文件旁的 `.env.served` 只作为旧版 dotenv 回退输入；新模板不会创建它。
 - 项目 `.env` 与 served 无关，served 永远不会读取它。
-- 工作目录优先级为启用时的 `--workdir` 覆盖值、配置 `cwd`、配置文件所在目录。
-  CLI 相对路径相对于调用目录，配置相对 `cwd` 相对于配置文件所在目录。
-- 管理器通过用户拥有的启用记录发现已启用服务。管理器通过持久 run 记录恢复服务或接管活动 runner。
-- 服务名在所有受管服务中必须全局唯一。已启用服务的名称来自 JSON。run 服务的名称来自
-  `--name` 或清洗后的最终工作目录名。
-- 已启用服务需要改名时，先 `disable`，再修改名称，最后重新 `enable`。
+- 工作目录由配置文件中的 `cwd`（相对配置文件所在目录或绝对路径）决定；省略或为 `null` 时
+  使用配置文件所在目录。
+- 管理器通过用户拥有的启用软链接发现并恢复所有受管服务。
+- 服务名在所有受管服务中必须全局唯一，来自配置文件中的 `name`。
+- 服务需要改名时，先 `disable`，再修改名称，最后重新 `enable`。
 
-启用注册表为：
+启用注册表为纯软链接：
 
 ```text
 ~/.config/served/enabled/<name> -> /path/to/service-directory
+~/.config/served/enabled/<name> -> /path/to/config-file
 ```
 
-普通目录启用保留目录软链接。显式使用 `-f` 或 `--workdir` 时，在同一位置原子发布
-权限为 `0600` 的版本化 JSON 记录，保存目录或文件来源和可选工作目录覆盖值。旧链接
-无需迁移。restart 和恢复读取原来源；覆盖值需 disable 后重新 enable 才能更换或清除。
+默认 `served enable` 创建指向项目目录的软链接；显式 `served enable -f <path>` 创建指向该
+配置文件的软链接。旧版本遗留的非软链接注册文件、`~/.config/served/run/` 和 `transient.json`
+在启动时打印警告并忽略（保留原文件），不影响合规软链接服务运行。
 
 ## 配置
 
@@ -122,12 +120,11 @@ manager 在恢复、enable 和 restart 时把自动发现的 warning 写入 trac
 
 ### `served`
 
-打开全局服务管理 TUI。它列出管理器已知的所有受管服务及其 `enabled` 或 `run` 类型。
-与当前工作目录无关。
+打开全局服务管理 TUI。它列出管理器已知的所有受管服务，与当前工作目录无关。
 
-空列表提示使用 `served enable` 或 `served run` 注册服务。
+空列表提示使用 `served enable` 注册服务。
 
-未启用且未通过 `served run` 创建的目录不能由管理器控制。
+未启用的目录不能由管理器控制。
 
 ### `served edit`
 
@@ -143,49 +140,27 @@ manager 在恢复、enable 和 restart 时把自动发现的 warning 写入 trac
 
 ### `served enable`
 
-支持 `-f/--file PATH` 与 `--workdir DIR`。未指定文件时，在指定工作目录中查找默认配置；
-未指定工作目录时，在调用目录查找。配置 `cwd` 不参与配置发现。
+支持 `-f/--file PATH`。未指定文件时在当前调用目录查找默认配置；指定 `-f` 时解析该路径。
+配置 `cwd` 不参与配置发现，仅决定进程启动时的工作目录。
 
-1. 按配置文件选择规则读取并校验 JSON5，包括可选的 `env` 对象和旧版 `.env.served` 回退。
+1. 按配置文件选择规则读取并校验 JSON5，包括可选的 `cwd`、`env` 对象和旧版 `.env.served` 回退。
 2. 拒绝缺失或无效的配置。
-3. 拒绝重复的全局服务名。
-4. 创建用户级启用记录，启动设置失败时回滚记录。
+3. 拒绝重复的全局服务名（以及与遗留非软链接条目冲突的名称）。
+4. 在 `~/.config/served/enabled/<name>` 创建指向目录或配置文件的软链接，启动设置失败时回滚链接。
 5. 在管理器中启动服务。
-
-没有独立的 `start` 命令。
-
-### `served run [options] -- <program> [args...]`
-
-在当前目录或 `--workdir DIR` 指定的目录创建 run 服务。manager 必须已经运行。该命令不得读取或创建 `.served.json5`、
-`.served.json` 和 `.env.served`，也不得创建启用链接。创建成功后，该命令必须只输出服务名
-并返回。
-
-- `--name` 可选，默认使用清洗后的最终工作目录名。
-- 默认启用 TTY 和 PTY 尺寸同步。`--no-tty` 和 `--no-sync-rows-cols` 分别关闭这两个选项。
-- `--restart` 接受 `never`、`on-failure`、`always`，默认 `never`。
-- `--persist-logs` 默认关闭。`--log-max-bytes` 和 `--log-max-files` 的默认值与配置文件相同。
-- `--env KEY=VALUE` 可以重复。字面量值覆盖 manager 环境快照中的同名键。一个键重复出现
-  时，最后一个值生效。
-- `--` 后必须至少有一个 UTF-8 参数。参数必须保持原始边界。served 不得解释 shell
-  元字符。需要 shell 语法时，用户必须显式传入 `sh -c`。
-
-run 服务必须支持 list、TUI、start、stop、attach、history、restart 和 disable。进程退出后，服务必须
-保持 `stopped` 状态。manager handoff、relinquish 或异常崩溃后，新 manager 必须接管仍在
-运行的 runner。显式 shutdown 和正常停止 manager 保留定义；下次启动或主机重启后恢复 run 服务。
 
 ### `served disable [name]`
 
 停止并移除服务。不带名称时使用当前工作目录。提供名称后，可以从任意目录控制受管服务。
 start、stop、restart、disable、attach、history 均不接受 `-f`。目录匹配多个服务时拒绝操作，按名称排序
 列出候选并要求指定名称；不能任意选择一个服务。
-已启用服务同时删除启用记录。run 服务删除持久托管记录。两种服务都保留持久化日志。
+同时删除对应的启用软链接，保留持久化日志。
 
 ### `served start [name]` 与 `served stop [name]`
 
 两个命令只操作已受管服务，沿用按名称或当前目录定位的规则。start 不自动注册服务。
 start 对运行、启动和自动重启退避中的服务成功返回，不更换进程、不读取配置。
-对停止或失败的已启用服务，start 重新加载注册配置并校验；失败保持停止。
-run 服务使用创建时的命令、选项和环境。stop 对停止服务成功返回。
+对停止或失败的服务，start 重新加载注册配置并校验；失败保持停止。stop 对停止服务成功返回。
 
 stop 终止进程组并取消自动重启，保留注册、runner、身份元数据和全部现存日志历史。
 停止成功后 PID 为空、状态为 stopped；attach 断开，history 仍可用。
@@ -196,24 +171,20 @@ stop 终止进程组并取消自动重启，保留注册、runner、身份元数
 即使磁盘配置已编辑为无效内容也不得启动进程；显式 start/restart 才读取新配置。
 manager 存活期间重建故障 runner 保留已知停止意图。manager 和 runner 同时丢失时不承诺
 恢复该意图。不引入永久停止文件。正常 shutdown 后完整启动 manager 或主机重启时，
-已启用服务和 run 服务都会自动启动。
+所有已启用服务都会自动启动。
 
-公共 manager 协议使用 v10。runner 协议保持 additive v1，通过可缺省能力字段区分支持情况。
+公共 manager 协议使用 v12。runner 协议保持 additive v1，通过可缺省能力字段区分支持情况。
 旧 runner 不支持新操作时返回迁移提示，不能自动替换或退回完整关闭请求。
-需 disable 后按原来源与工作目录覆盖重新 enable，或按原命令、选项和环境重新 run；
-提示该操作丢失内存历史、保留磁盘日志。
+需 disable 后重新 enable；提示该操作丢失内存历史、保留磁盘日志。
 
 ### `served restart [name]`
 
 不带名称时操作当前服务目录。提供名称后，可以从任意目录操作对应的受管服务。
 
-重启已启用服务时，manager 必须按选择规则重新读取当前配置和旧版环境回退文件。manager
+重启服务时，manager 必须沿软链接重新读取当前配置和旧版环境回退文件。manager
 必须先完成校验，再停止并启动服务。没有独立的 `reload` 操作。
 
-重启 run 服务时，manager 必须使用创建时保存的命令、选项和环境。需要修改这些值时，用户
-必须先 disable，再重新执行 `served run`。
-
-校验必须在停止旧进程前完成。JSON5、`env` 或旧版 `.env.served` 无效时，保持当前运行的
+校验必须在停止旧进程前完成。JSON5、`cwd`、`env` 或旧版 `.env.served` 无效时，保持当前运行的
 服务不变，并报告错误。
 
 ### `served attach [name]`
@@ -244,7 +215,7 @@ attach-unavailable 响应。交互式 CLI attach 会警告，并在当前记录�
 
 ### `served list`
 
-列出当前由管理器管理的服务。每个服务必须显示 `kind=enabled` 或 `kind=run`。
+列出当前由管理器管理的服务及其状态、PID、TTY、重启策略和工作目录。
 
 ## 进程生命周期
 
@@ -309,7 +280,7 @@ attach-unavailable 响应。交互式 CLI attach 会警告，并在当前记录�
 
 全局 TUI 遵循 `docs/TUI-DESIGN.md` 的无框单列规范：
 
-- 服务列表显示名称和状态，底部显示选中项路径和类型；
+- 服务列表显示名称和状态，底部显示选中项路径；
 - Enter 打开固定顺序的操作菜单：Attach、Start、Stop、Restart、History、Disable；
 - 保留 a/s/x/r/h/d 直接快捷键，Disable 默认取消并确认后执行；
 - ? 显示上下文帮助；历史列表、内容、帮助、错误和确认复用无框页面；
@@ -333,7 +304,7 @@ attach-unavailable 响应。交互式 CLI attach 会警告，并在当前记录�
   launchd 托管，不依赖用户登录会话，并设置 `AbandonProcessGroup` 保留独立 runner。
 - TUI 和命令通过 `$HOME/.local/state/served/runtime/served.sock` 通信。
 - socket 只允许该用户访问。
-- 所有受管服务使用与管理器相同的用户身份。Linux 下默认通过 `noNewPrivileges`（默认 `true`，`served run` 可用 `--allow-new-privileges` 关闭）限制单个服务获取新权限；需要 `sudo`、setuid 工具或文件 capabilities 的服务可显式设为 `false`。
+- 所有受管服务使用与管理器相同的用户身份。Linux 下默认通过 `noNewPrivileges`（默认 `true`）限制单个服务获取新权限；需要 `sudo`、setuid 工具或文件 capabilities 的服务可显式设为 `false`。
 - 不提供 root 模式、提权、容器隔离、namespace 策略、资源限制、依赖图或健康检查协议。
 - 每个受管服务拥有独立运行器。manager 崩溃或被守护程序重启时，接管机制会保留 runner
   和服务进程。systemd 集成还使用 `KillMode=process`。明确的 shutdown、disable 停止对应
@@ -454,8 +425,7 @@ attach-unavailable 响应。交互式 CLI attach 会警告，并在当前记录�
     旧文件。
 17. `served attach <name>` 进入运行中的 PTY 服务，不打开 TUI；`Ctrl-C` 退出会话但保持
     服务运行。
-18. `served attach` 根据当前目录解析受管服务。未启用且未通过 `served run` 创建的目录会被
-    拒绝。运行中的管道服务可以只读方式 attach。
+18. `served attach` 根据当前目录解析受管服务。未启用的目录会被拒绝。运行中的管道服务可以只读方式 attach。
 19. 直接 attach 进入和退出备用屏幕并恢复 shell；TUI attach 返回完整重绘的管理器页面。
 20. 多个管道观察者都能收到实时 raw 输出，管道输入不会到达受管服务。
 21. 持久化历史写入 `latest.log`，按上一次运行的开始时间归档，并通过 TUI 和管理器读取
@@ -492,12 +462,11 @@ attach-unavailable 响应。交互式 CLI attach 会警告，并在当前记录�
 36. 安装器把当前用户的旧固定 system service 自动迁移到模板实例；可用时保留 runner，
     失败时明确报告受控停止。
 37. 卸载一个用户实例时，如果其他实例仍 enabled 或 active，共享二进制和模板保持不变。
-38. `served run -- <program> [args...]` 在没有有效配置文件时创建 run 服务。该命令完整保留
-    argv 边界，继承 manager 环境，并应用 CLI `--env` 覆盖。
-39. run 服务出现在 list 和 TUI 中。它支持 attach、history、restart 和按名称或目录
-    disable。名称冲突不得改变已有服务；同一工作目录允许多个服务。
-40. manager 异常退出后，新 manager 接管 run 服务的 runner，且服务 PID 不变。正常
-    shutdown 停止服务并保留持久定义。主机重启后必须自动启动该服务。
+38. （已由 ADR 0017 移除）原 `served run` 命令及相关临时/持久 run 注册路径已取消。
+39. 启动时检测到遗留的 `enabled/` 非软链接条目、`~/.config/served/run/` 或 `transient.json` 时，
+    输出明确警告并忽略，不删除旧文件，也不影响其他合规软链接服务的恢复与运行；安装/升级脚本输出醒目提示。
+40. `served enable -f <path>` 在 `enabled/<name>` 创建指向配置文件本身的纯软链接；默认 `served enable`
+    创建指向项目目录的纯软链接。
 41. macOS plist 通过 `plutil` 校验，以普通安装用户和规范 HOME 运行，并设置 KeepAlive、
     退出超时、私有 umask 与 `AbandonProcessGroup`。
 42. macOS 覆盖升级 handoff 所有活动 LaunchDaemon；服务 PID 不变，未加载实例保持未加载，
@@ -507,19 +476,17 @@ attach-unavailable 响应。交互式 CLI attach 会警告，并在当前记录�
     失败和不支持的平台或架构不会执行安装器。
 
 45. `edit -f --path` 支持任意文件名、创建父目录、保留已有源文本，并跳过默认文件发现和警告。
-46. `enable -f` 与配置 `cwd`、`--workdir` 按约定解析相对路径和优先级；PTY、pipe 均在最终
-    目录运行，`.env.served` 从配置旁读取。显式文件缺失或无效时不得回退。
-47. 普通目录链接和新启用记录均能恢复；自定义来源与覆盖值在 restart、崩溃接管、handoff
-    和正常启动后保留。配置未变化时接管保持 PID。无效重启不得停止旧进程。
-48. enabled 与 run 服务可共用工作目录。按目录操作遇到多个候选时拒绝执行并列出
-    名称；按名称操作只影响指定服务。
-49. `enable --workdir` 未传 `-f` 时从指定目录发现配置；`run --workdir` 的默认名称取最终
-    工作目录名，仍忽略项目配置。manager 协议为 v11，runner wire 保持 v1。
+46. `enable -f` 与配置 `cwd` 按配置文件目录基准解析相对路径；PTY、pipe 均在最终目录运行，
+    `.env.served` 从配置旁读取。显式文件缺失或无效时不得回退。
+47. 目录软链接和文件软链接均能恢复；配置中的 `cwd` 在 restart、崩溃接管、handoff 和正常启动后
+    生效。配置未变化时接管保持 PID。无效重启不得停止旧进程。
+48. 多个已启用服务可共用工作目录。按目录操作遇到多个候选时拒绝执行并列出名称；按名称操作只影响指定服务。
+49. manager 协议为 v12，CLI JSON schema 为 v3，runner wire 保持 v1。
 
 50. PTY 和 pipe 服务支持 start/stop；重复操作成功，运行中 start 不读取配置，停止后 start
     校验新配置，失败保持停止。保留注册、runner、历史，stop 断开 attach，restart 可解除停止。
-51. 手动停止跨 handoff、崩溃接管和 relinquish 保留，包括配置已无效和 run 服务；完整
-    shutdown 后启动恢复 enabled 和 run 服务。活跃 manager 重建停止 runner 时不得启动进程。
+51. 手动停止跨 handoff、崩溃接管和 relinquish 保留，包括配置已无效的服务；完整
+    shutdown 后启动恢复所有已启用服务。活跃 manager 重建停止 runner 时不得启动进程。
 52. stop 取消自动重启退避；快速退出、连续 stop/start 和输出背压不得导致通道错误或旧
     事件污染。停止失败保留控制能力并返回错误。
 53. 新命令遇到旧 runner 返回迁移提示，保留 PID、注册和历史，不发送旧 Stop 等变更请求。

@@ -38,14 +38,6 @@ impl ServedPaths {
         self.config_home.join("served").join("enabled")
     }
 
-    pub fn run_registry_dir(&self) -> PathBuf {
-        self.config_home.join("served").join("run")
-    }
-
-    pub fn run_definition(&self, name: &str) -> PathBuf {
-        self.run_registry_dir().join(format!("{name}.json"))
-    }
-
     pub fn socket_path(&self) -> PathBuf {
         self.runtime_dir.join("served.sock")
     }
@@ -72,10 +64,6 @@ impl ServedPaths {
 
     pub fn runner_metadata(&self, name: &str) -> PathBuf {
         self.runner_dir(name).join("runner.json")
-    }
-
-    pub fn transient_definition(&self, name: &str) -> PathBuf {
-        self.runner_dir(name).join("transient.json")
     }
 }
 
@@ -114,10 +102,6 @@ mod tests {
         assert_eq!(
             paths.runner_socket("api"),
             Path::new("/tmp/served-home/.local/state/served/runtime/runners/api/runner.sock")
-        );
-        assert_eq!(
-            paths.transient_definition("api"),
-            Path::new("/tmp/served-home/.local/state/served/runtime/runners/api/transient.json")
         );
     }
 }

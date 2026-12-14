@@ -1,6 +1,6 @@
 # ADR 0011：无配置临时服务
 
-- 状态：生命周期与持久化决策已由 [ADR 0016](0016-persistent-run-services.md) 替代；下文保留历史决策。
+- 状态：生命周期与持久化决策先后由 [ADR 0016](0016-persistent-run-services.md) 与 [ADR 0017](0017-symlink-only-registry-and-remove-run.md) 替代（`served run` 已移除）；下文保留历史决策。
 - 日期：2026-08-20
 
 ## 背景

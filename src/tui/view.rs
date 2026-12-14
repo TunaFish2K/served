@@ -10,9 +10,9 @@ use unicode_width::UnicodeWidthStr;
 
 use super::model::{
     HistoryView, MainUi, Notice, Page, Reader, ServiceAction, SortOrder, StateFilter, Tone,
-    display_path, kind_name, state_name,
+    display_path, state_name,
 };
-use crate::protocol::{HistoryRecord, ServiceInfo, ServiceKind, ServiceState};
+use crate::protocol::{HistoryRecord, ServiceInfo, ServiceState};
 
 pub(super) fn colors_enabled() -> bool {
     std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty())
@@ -947,7 +947,7 @@ fn draw_services(frame: &mut Frame<'_>, ui: &mut MainUi, notice: Option<&Notice>
         let message = if stale {
             "Manager unavailable. Retrying…"
         } else {
-            "No services. Use served enable,\nor served run -- <command>."
+            "No services. Use served edit\nand served enable to register one."
         };
         frame.render_widget(
             Paragraph::new(message).style(if stale {
@@ -1011,13 +1011,7 @@ fn draw_services(frame: &mut Frame<'_>, ui: &mut MainUi, notice: Option<&Notice>
                 if show_path {
                     let state_pad = " ".repeat(10usize.saturating_sub(state.width()) + 2);
                     let path = display_path(&service.directory);
-                    let inline_path = if service.kind == ServiceKind::Run {
-                        let suffix = " · run";
-                        let clipped = clip(&path, path_width.saturating_sub(suffix.width()), true);
-                        format!("{clipped}{suffix}")
-                    } else {
-                        clip(&path, path_width, true)
-                    };
+                    let inline_path = clip(&path, path_width, true);
                     spans.push(Span::raw(state_pad));
                     spans.push(Span::styled(inline_path, muted()));
                 }
@@ -1073,16 +1067,8 @@ fn draw_service_detail(
     } else if let Some(notice) = notice {
         clip(&notice.text, usize::from(area.width), false)
     } else if let Some(service) = service {
-        let kind = kind_name(&service.kind);
         let path = display_path(&service.directory);
-        format!(
-            "{} · {kind}",
-            clip(
-                &path,
-                usize::from(area.width).saturating_sub(kind.len() + 3),
-                true
-            )
-        )
+        clip(&path, usize::from(area.width), true)
     } else {
         String::new()
     };
@@ -1437,7 +1423,8 @@ mod tests {
                 .draw(|frame| draw_main(frame, &mut ui, ""))
                 .unwrap();
             assert!(rendered(&terminal).contains("served enable"));
-            assert!(rendered(&terminal).contains("served run"));
+            assert!(rendered(&terminal).contains("served edit"));
+            assert!(!rendered(&terminal).contains("served run"));
             assert!(rendered(&terminal).contains("? help   esc/q quit"));
         }
         terminal.backend_mut().resize(30, 8);

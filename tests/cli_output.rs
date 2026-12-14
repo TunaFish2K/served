@@ -11,7 +11,7 @@ fn cli(args: &[&str]) -> Output {
 fn document(output: &Output, status: i32) -> Value {
     assert_eq!(output.status.code(), Some(status), "{output:?}");
     let value: Value = serde_json::from_slice(&output.stdout).expect("one JSON document");
-    assert_eq!(value["schema_version"], 2);
+    assert_eq!(value["schema_version"], 3);
     assert_eq!(value["ok"], status == 0);
     assert_eq!(output.stdout.last(), Some(&b'\n'));
     assert!(output.stderr.is_empty(), "{output:?}");
@@ -89,6 +89,8 @@ fn json_parameter_errors_are_structured_and_reject_interactive_commands_early() 
         vec!["history", "--stdout", "--output", "json"],
         vec!["history", "--json", "--output", "json"],
         vec!["history", "--list", "--run", "latest", "--output", "json"],
+        vec!["--output", "json", "run", "--", "true"],
+        vec!["enable", "--workdir", "/tmp", "--output", "json"],
     ] {
         assert_eq!(
             document(&cli(&args), 2)["error"]["code"],
@@ -121,10 +123,9 @@ fn noninteractive_edit_never_creates_a_file_without_explicit_intent() {
 }
 #[test]
 fn output_flags_after_program_separator_are_not_cli_flags() {
-    let output = cli(&["run", "--", "echo", "--output", "json"]);
+    let output = cli(&["exec", "--", "/bin/false", "--output", "json"]);
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
-    assert!(!output.stderr.is_empty());
 }
 
 #[test]

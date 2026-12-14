@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, io};
+use std::io;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -8,35 +8,7 @@ pub use crate::ipc::{
     Frame, HandoffStream, MAX_FRAME_LENGTH, framed, into_handoff, receive_json, send_json,
 };
 
-pub const PROTOCOL_VERSION: u32 = 11;
-
-fn default_no_new_privileges() -> bool {
-    true
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ServiceKind {
-    Enabled,
-    Run,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RunSpec {
-    pub directory: String,
-    pub name: String,
-    pub argv: Vec<String>,
-    pub tty: bool,
-    #[serde(rename = "syncRowsCols")]
-    pub sync_rows_cols: bool,
-    #[serde(rename = "noNewPrivileges", default = "default_no_new_privileges")]
-    pub no_new_privileges: bool,
-    pub restart: String,
-    pub persist_logs: bool,
-    pub log_max_bytes: u64,
-    pub log_max_files: u32,
-    pub env: BTreeMap<String, String>,
-}
+pub const PROTOCOL_VERSION: u32 = 12;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Target {
@@ -53,10 +25,6 @@ pub enum Request {
     Enable {
         directory: String,
         file: Option<String>,
-        workdir: Option<String>,
-    },
-    Run {
-        spec: RunSpec,
     },
     Disable {
         target: Target,
@@ -115,7 +83,6 @@ pub struct ServiceInfo {
     pub config_file: Option<String>,
     pub name: String,
     pub directory: String,
-    pub kind: ServiceKind,
     pub state: ServiceState,
     pub pid: Option<u32>,
     pub tty: bool,
@@ -205,7 +172,7 @@ pub async fn request(socket_path: &std::path::Path, request: Request) -> Result<
     Ok(response)
 }
 
-/// Only manager transfer requests retain their v9/v10 meaning. Never downgrade Run or List.
+/// Only manager transfer requests retain their legacy wire meaning. Never downgrade List or Enable.
 pub(crate) async fn transfer_request(
     socket_path: &std::path::Path,
     request: Request,
@@ -218,12 +185,18 @@ pub(crate) async fn transfer_request(
     }
     let mut frame = match connect(socket_path).await {
         Ok(frame) => frame,
-        Err(current_error) => match connect_version(socket_path, 10).await {
-            Ok(frame) => frame,
-            Err(_) => connect_version(socket_path, 9)
-                .await
-                .with_context(|| format!("manager transfer negotiation failed: {current_error}"))?,
-        },
+        Err(current_error) => {
+            let mut negotiated = None;
+            for legacy_version in [11, 10, 9] {
+                if let Ok(frame) = connect_version(socket_path, legacy_version).await {
+                    negotiated = Some(frame);
+                    break;
+                }
+            }
+            negotiated.ok_or_else(|| {
+                anyhow::anyhow!("manager transfer negotiation failed: {current_error}")
+            })?
+        }
     };
     // Retry only the handshake; a transfer request is sent at most once.
     send_json(&mut frame, &request).await?;
@@ -259,7 +232,7 @@ mod tests {
             let listener = tokio::net::UnixListener::bind(&path).unwrap();
             let expected = serde_json::to_value(&transfer).unwrap();
             let server = tokio::spawn(async move {
-                for requested in [PROTOCOL_VERSION, 10, 9, PROTOCOL_VERSION] {
+                for requested in [PROTOCOL_VERSION, 11, 10, 9, PROTOCOL_VERSION] {
                     let (stream, _) = listener.accept().await.unwrap();
                     let mut frame = framed(stream);
                     assert!(
@@ -296,23 +269,21 @@ mod tests {
     }
 
     #[test]
-    fn enable_v8_preserves_independent_file_and_workdir() {
+    fn enable_preserves_directory_and_optional_file() {
         let request = Request::Enable {
             directory: "/caller".to_owned(),
             file: Some("/configs/api.custom".to_owned()),
-            workdir: Some("/srv/api".to_owned()),
         };
         let value = serde_json::to_value(&request).unwrap();
         assert_eq!(
             value,
             serde_json::json!({"Enable": {
-                "directory":"/caller", "file":"/configs/api.custom", "workdir":"/srv/api"
+                "directory":"/caller", "file":"/configs/api.custom"
             }})
         );
         let parsed: Request = serde_json::from_value(value).unwrap();
         assert!(
-            matches!(parsed, Request::Enable { file: Some(file), workdir: Some(workdir), .. }
-            if file == "/configs/api.custom" && workdir == "/srv/api")
+            matches!(parsed, Request::Enable { file: Some(file), .. } if file == "/configs/api.custom")
         );
     }
 
@@ -421,7 +392,7 @@ mod tests {
     }
 
     #[test]
-    fn run_request_keeps_the_v7_wire_shape() {
+    fn history_chunk_keeps_the_directory_target_wire_shape() {
         assert_eq!(
             serde_json::to_value(Request::HistoryChunk {
                 target: Target::Directory("/srv/api".to_owned()),
@@ -439,56 +410,15 @@ mod tests {
                 }
             })
         );
-
-        assert_eq!(
-            serde_json::to_value(Request::Run {
-                spec: RunSpec {
-                    directory: "/srv/api".to_owned(),
-                    name: "api".to_owned(),
-                    argv: vec![
-                        "printf".to_owned(),
-                        "%s".to_owned(),
-                        "hello world".to_owned()
-                    ],
-                    tty: false,
-                    sync_rows_cols: true,
-                    no_new_privileges: false,
-                    restart: "never".to_owned(),
-                    persist_logs: false,
-                    log_max_bytes: 1024,
-                    log_max_files: 3,
-                    env: BTreeMap::from([("PORT".to_owned(), "8080".to_owned())]),
-                },
-            })
-            .expect("serialize run request"),
-            serde_json::json!({
-                "Run": {
-                    "spec": {
-                        "directory": "/srv/api",
-                        "name": "api",
-                        "argv": ["printf", "%s", "hello world"],
-                        "tty": false,
-                        "syncRowsCols": true,
-                        "noNewPrivileges": false,
-                        "restart": "never",
-                        "persist_logs": false,
-                        "log_max_bytes": 1024,
-                        "log_max_files": 3,
-                        "env": { "PORT": "8080" }
-                    }
-                }
-            })
-        );
     }
 
     #[test]
-    fn service_kind_keeps_the_v7_wire_shape() {
+    fn service_info_omits_removed_kind_field() {
         let service = ServiceInfo {
-            config_file: None,
-            name: "scratch".to_owned(),
-            directory: "/srv/scratch".to_owned(),
+            config_file: Some("/srv/api/.served.json5".to_owned()),
+            name: "api".to_owned(),
+            directory: "/srv/api".to_owned(),
             state: ServiceState::Running,
-            kind: ServiceKind::Run,
             tty: true,
             restart: "never".to_owned(),
             persist_logs: false,
@@ -501,7 +431,7 @@ mod tests {
             services: vec![service],
         })
         .expect("serialize services");
-        assert_eq!(value["Services"]["services"][0]["kind"], "run");
+        assert!(value["Services"]["services"][0].get("kind").is_none());
     }
 
     #[tokio::test]

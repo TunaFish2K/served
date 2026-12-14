@@ -1,8 +1,7 @@
 use std::{
     collections::HashMap,
-    fs::{self, OpenOptions},
-    io::Write,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink},
+    fs,
+    os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -12,14 +11,12 @@ use anyhow::{Context, Result, bail};
 use tokio::{sync::mpsc, task::JoinHandle, time::sleep};
 use tracing::{info, warn};
 
-use serde::{Deserialize, Serialize};
-
 use crate::{
-    config::{LoadedService, RestartPolicy, ServiceConfig, ServiceSource, load_source},
+    config::{LoadedService, ServiceSource, load_source},
     paths::ServedPaths,
     process,
     protocol::{
-        HandoffStream, HistoryRecord, Request, Response, RunSpec, ServiceInfo, ServiceKind,
+        HandoffStream, HistoryRecord, Request, Response, ServiceInfo,
         ServiceState as PublicServiceState, Target, into_handoff, receive_json, send_json,
     },
     runner_protocol::{
@@ -29,14 +26,7 @@ use crate::{
 
 const RUNNER_START_ATTEMPTS: usize = 100;
 const RUNNER_START_DELAY: Duration = Duration::from_millis(20);
-const RUN_DEFINITION_VERSION: u32 = 1;
 pub const SUPERVISOR_RELINQUISH_EXIT_CODE: i32 = 75;
-
-#[derive(Debug, Serialize, Deserialize)]
-struct RunDefinition {
-    version: u32,
-    spec: LaunchSpec,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DaemonExit {
@@ -65,82 +55,40 @@ enum PrepareAttachError {
     },
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct EnabledDefinition {
-    version: u32,
-    source: ServiceSource,
-    workdir: Option<PathBuf>,
+fn read_enabled_source(path: &Path) -> Result<ServiceSource, String> {
+    let metadata = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+    if !metadata.file_type().is_symlink() {
+        return Err(format!(
+            "legacy non-symlink entry {} is ignored; enabled/ only accepts symlinks now — move cwd into the config file, remove this entry, and re-enable with 'served enable [-f <path>]'",
+            path.display()
+        ));
+    }
+    let target = fs::canonicalize(path).map_err(|error| error.to_string())?;
+    if target.is_dir() {
+        Ok(ServiceSource::Directory(target))
+    } else if target.is_file() {
+        Ok(ServiceSource::File(target))
+    } else {
+        Err(format!(
+            "enable link {} must point to a directory or configuration file",
+            path.display()
+        ))
+    }
 }
 
-impl EnabledDefinition {
-    fn read(path: &Path) -> Result<Self, String> {
-        let metadata = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
-        if metadata.file_type().is_symlink() {
-            let directory = fs::canonicalize(path).map_err(|error| error.to_string())?;
-            if !directory.is_dir() {
-                return Err("legacy enable link must point to a directory".to_owned());
-            }
-            return Ok(Self {
-                version: 1,
-                source: ServiceSource::Directory(directory),
-                workdir: None,
-            });
-        }
-        let definition: Self =
-            serde_json::from_slice(&fs::read(path).map_err(|error| error.to_string())?)
-                .map_err(|error| format!("invalid enabled definition: {error}"))?;
-        let source_path = match &definition.source {
-            ServiceSource::Directory(path) | ServiceSource::File(path) => path,
-        };
-        if definition.version != 1
-            || !source_path.is_absolute()
-            || definition
-                .workdir
-                .as_ref()
-                .is_some_and(|path| !path.is_absolute())
-        {
-            return Err("unsupported or invalid enabled definition".to_owned());
-        }
-        Ok(definition)
-    }
+fn legacy_run_registry_dir(paths: &ServedPaths) -> PathBuf {
+    paths.config_home.join("served").join("run")
+}
 
-    fn load(
-        &self,
-        environment: &std::collections::BTreeMap<String, String>,
-    ) -> Result<LoadedService, String> {
-        load_source(&self.source, self.workdir.as_deref(), environment)
-            .map_err(|error| error.to_string())
-    }
-
-    fn write(&self, path: &Path) -> Result<(), String> {
-        let temporary = path.with_file_name(format!(
-            ".{}.{}.tmp",
-            path.file_name().unwrap().to_string_lossy(),
-            rand::random::<u64>()
-        ));
-        let result = (|| -> Result<(), String> {
-            let bytes = serde_json::to_vec_pretty(self).map_err(|error| error.to_string())?;
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temporary)
-                .map_err(|error| error.to_string())?;
-            file.write_all(&bytes).map_err(|error| error.to_string())?;
-            file.sync_all().map_err(|error| error.to_string())?;
-            // Publish without replacing another registration, including a dangling link.
-            fs::hard_link(&temporary, path).map_err(|error| error.to_string())?;
-            Ok(())
-        })();
-        let _ = fs::remove_file(temporary);
-        result
-    }
+fn has_legacy_run_artifact(paths: &ServedPaths, name: &str) -> bool {
+    legacy_run_registry_dir(paths)
+        .join(format!("{name}.json"))
+        .is_file()
+        || paths.runner_dir(name).join("transient.json").is_file()
 }
 
 struct ManagedService {
     definition: LoadedService,
-    kind: ServiceKind,
     runner_socket: PathBuf,
     status: RunnerStatus,
     watcher_generation: u64,
@@ -174,8 +122,7 @@ impl ManagerState {
 
     async fn restore_services(&mut self) {
         self.restore_enabled().await;
-        self.restore_runs().await;
-        self.restore_transients().await;
+        self.warn_legacy_run_artifacts();
         self.cleanup_orphan_runners().await;
     }
 
@@ -191,17 +138,15 @@ impl ManagerState {
         for entry in entries.flatten() {
             let link = entry.path();
             let name = entry.file_name().to_string_lossy().to_string();
-            let loaded = match EnabledDefinition::read(&link) {
-                Ok(definition) => self.load_for_restore(&name, &definition).await,
+            let loaded = match read_enabled_source(&link) {
+                Ok(source) => self.load_for_restore(&name, &source).await,
                 Err(error) => Err(error),
             };
             match loaded {
                 Ok(service) if service.config.name == name => {
                     if self.services.contains_key(&name) {
                         warn!(service = %name, "ignoring duplicate enabled service");
-                    } else if let Err(error) =
-                        self.ensure_service(service, ServiceKind::Enabled).await
-                    {
+                    } else if let Err(error) = self.ensure_service(service).await {
                         warn!(service = %name, %error, "cannot restore enabled service");
                     }
                 }
@@ -215,10 +160,49 @@ impl ManagerState {
         }
     }
 
+    fn warn_legacy_run_artifacts(&self) {
+        let run_dir = legacy_run_registry_dir(&self.paths);
+        if let Ok(entries) = fs::read_dir(&run_dir) {
+            let mut names: Vec<_> = entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| !name.starts_with('.'))
+                .collect();
+            names.sort();
+            if !names.is_empty() {
+                warn!(
+                    path = %run_dir.display(),
+                    entries = ?names,
+                    "`served run` has been removed; ignoring legacy run definitions and leaving them on disk — create .served.json5 files and register them with `served enable`"
+                );
+            }
+        }
+        if let Ok(entries) = fs::read_dir(self.paths.runners_dir()) {
+            let mut names: Vec<_> = entries
+                .flatten()
+                .filter_map(|entry| {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    self.paths
+                        .runner_dir(&name)
+                        .join("transient.json")
+                        .is_file()
+                        .then_some(name)
+                })
+                .collect();
+            names.sort();
+            if !names.is_empty() {
+                warn!(
+                    services = ?names,
+                    "`served run` has been removed; ignoring legacy transient run definitions and leaving them on disk"
+                );
+            }
+        }
+    }
+
     async fn load_for_restore(
         &self,
         name: &str,
-        definition: &EnabledDefinition,
+        source: &ServiceSource,
     ) -> Result<LoadedService, String> {
         validate_target_name(name)?;
         if let Ok(status) = self
@@ -228,7 +212,7 @@ impl ManagerState {
             if status.manually_stopped {
                 if let Some(spec) = status.spec {
                     let mut service = spec.into_loaded().map_err(|error| error.to_string())?;
-                    service.config_file = match &definition.source {
+                    service.config_file = match source {
                         ServiceSource::File(file) => Some(file.clone()),
                         ServiceSource::Directory(directory) => {
                             crate::config::resolve_config_file(directory)
@@ -239,179 +223,16 @@ impl ManagerState {
                 }
             }
         }
-        definition.load(&self.base_environment)
+        load_source(source, &self.base_environment).map_err(|error| error.to_string())
     }
 
-    async fn restore_runs(&mut self) {
-        let entries = match fs::read_dir(self.paths.run_registry_dir()) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
-            Err(error) => {
-                warn!(%error, "cannot scan run service definitions");
-                return;
-            }
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|v| v.to_str()) != Some("json") {
-                continue;
-            }
-            let Some(name) = path.file_stem().and_then(|v| v.to_str()) else {
-                continue;
-            };
-            if validate_target_name(name).is_err() {
-                continue;
-            }
-            if fs::symlink_metadata(self.paths.registry_dir().join(name)).is_ok() {
-                warn!(service = %name, "enabled registration conflicts with run definition; retaining both records");
-                continue;
-            }
-            let loaded = read_run_definition(&path).and_then(|definition| {
-                let service = definition
-                    .spec
-                    .into_loaded()
-                    .map_err(|error| error.to_string())?;
-                service
-                    .config
-                    .validate()
-                    .map_err(|error| error.to_string())?;
-                if service.config.name != name || !service.directory.is_absolute() {
-                    return Err("inconsistent run definition".to_owned());
-                }
-                Ok(service)
-            });
-            match loaded {
-                Ok(service) => {
-                    let socket = self.paths.runner_socket(name);
-                    if let Ok(status) = self.fetch_runner_status(&socket, name).await {
-                        if status.spec.as_deref() == Some(&LaunchSpec::from_loaded(&service)) {
-                            let _ = self.track_service(service, ServiceKind::Run, socket, status);
-                            continue;
-                        }
-                        if status.spec.is_some() {
-                            warn!(service = %name, "live runner does not match run definition; retaining it unchanged");
-                            continue;
-                        }
-                    }
-                    if !service.directory.is_dir() {
-                        warn!(service = %name, directory = %service.directory.display(), "run working directory is unavailable; retaining definition");
-                        continue;
-                    }
-                    if let Err(error) = self.ensure_service(service, ServiceKind::Run).await {
-                        warn!(service = %name, %error, "cannot restore run service; retaining definition");
-                    }
-                }
-                Err(error) => {
-                    warn!(service = %name, %error, "cannot load run service; retaining definition")
-                }
-            }
-        }
-    }
-
-    async fn restore_transients(&mut self) {
-        let entries = match fs::read_dir(self.paths.runners_dir()) {
-            Ok(entries) => entries,
-            Err(error) => {
-                warn!(%error, "cannot scan transient service definitions");
-                return;
-            }
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if validate_target_name(&name).is_err() {
-                continue;
-            }
-            let path = self.paths.transient_definition(&name);
-            if !path.is_file() {
-                continue;
-            }
-            let definition = match read_run_definition(&path) {
-                Ok(definition) => definition,
-                Err(error) => {
-                    warn!(service = %name, %error, "invalid legacy transient definition; retaining it for inspection");
-                    continue;
-                }
-            };
-            if fs::symlink_metadata(self.paths.run_definition(&name)).is_ok() {
-                match read_run_definition(&self.paths.run_definition(&name)) {
-                    Ok(existing) if existing.spec == definition.spec => {
-                        remove_transient_files(&self.paths, &name)
-                    }
-                    _ => {
-                        warn!(service = %name, "legacy definition conflicts with persistent run record; retaining both")
-                    }
-                }
-                continue;
-            }
-            if fs::symlink_metadata(self.paths.registry_dir().join(&name)).is_ok() {
-                warn!(service = %name, "legacy definition conflicts with enabled registration; retaining it");
-                continue;
-            }
-            let service = match definition.spec.clone().into_loaded() {
-                Ok(service) => service,
-                Err(error) => {
-                    warn!(service = %name, %error, "discarding invalid transient launch spec");
-                    self.cleanup_transient_runner(&name).await;
-                    continue;
-                }
-            };
-            if service.config.name != name
-                || service.config.validate().is_err()
-                || !service.directory.is_absolute()
-            {
-                warn!(service = %name, "discarding inconsistent transient definition");
-                self.cleanup_transient_runner(&name).await;
-                continue;
-            }
-            if !runner_identity_alive(&self.paths.runner_metadata(&name)) {
-                warn!(service = %name, "discarding transient definition without a live runner");
-                self.cleanup_transient_runner(&name).await;
-                continue;
-            }
-            match self
-                .fetch_runner_status(&self.paths.runner_socket(&name), &name)
-                .await
-            {
-                Ok(status) if status.spec.as_deref() == Some(&definition.spec) => {
-                    let migrated = write_run_definition(&self.paths, &name, &definition.spec);
-                    match &migrated {
-                        Ok(()) => remove_transient_files(&self.paths, &name),
-                        Err(error) => {
-                            warn!(service = %name, %error, "cannot persist legacy run service; retaining legacy definition")
-                        }
-                    }
-                    // Adoption must not restart a live service, including when migration failed.
-                    if let Err(error) = self.track_service(
-                        service,
-                        ServiceKind::Run,
-                        self.paths.runner_socket(&name),
-                        status,
-                    ) {
-                        warn!(service = %name, %error, "cannot adopt legacy run service");
-                    }
-                }
-                Ok(_) => {
-                    warn!(service = %name, "discarding transient definition that does not match its runner");
-                    self.cleanup_transient_runner(&name).await;
-                }
-                Err(error) => {
-                    warn!(service = %name, %error, "live transient runner is temporarily unavailable");
-                }
-            }
-        }
-    }
-
-    async fn ensure_service(
-        &mut self,
-        service: LoadedService,
-        kind: ServiceKind,
-    ) -> Result<(), String> {
+    async fn ensure_service(&mut self, service: LoadedService) -> Result<(), String> {
         let name = service.config.name.clone();
         validate_target_name(&name)?;
         let runner_socket = self.ensure_runner_socket(&name).await?;
         let status = self.fetch_runner_status(&runner_socket, &name).await?;
         if status.manually_stopped {
-            return self.track_service(service, kind, runner_socket, status);
+            return self.track_service(service, runner_socket, status);
         }
         let preserve_stop = self
             .services
@@ -432,7 +253,7 @@ impl ManagerState {
         };
         self.runner_ok(&runner_socket, &name, request).await?;
         let status = self.fetch_runner_status(&runner_socket, &name).await?;
-        self.track_service(service, kind, runner_socket, status)
+        self.track_service(service, runner_socket, status)
     }
 
     async fn runner_ok(
@@ -453,7 +274,6 @@ impl ManagerState {
     fn track_service(
         &mut self,
         service: LoadedService,
-        kind: ServiceKind,
         runner_socket: PathBuf,
         status: RunnerStatus,
     ) -> Result<(), String> {
@@ -470,7 +290,6 @@ impl ManagerState {
             name,
             ManagedService {
                 definition: service,
-                kind,
                 runner_socket,
                 status,
                 watcher_generation,
@@ -546,19 +365,10 @@ impl ManagerState {
             Request::List => Ok(Response::Services {
                 services: self.list_services(),
             }),
-            Request::Enable {
-                directory,
-                file,
-                workdir,
-            } => {
-                self.enable(
-                    PathBuf::from(directory),
-                    file.map(PathBuf::from),
-                    workdir.map(PathBuf::from),
-                )
-                .await
+            Request::Enable { directory, file } => {
+                self.enable(PathBuf::from(directory), file.map(PathBuf::from))
+                    .await
             }
-            Request::Run { spec } => self.run_service(spec).await,
             Request::Disable { target } => self.disable(target).await,
             Request::Restart { target } => self.restart(target, false).await,
             Request::Start { target } => self.restart(target, true).await,
@@ -586,7 +396,7 @@ impl ManagerState {
     }
 
     async fn history_list(&mut self, target: Target) -> std::result::Result<Response, String> {
-        let (name, _, _) = self.resolve_target(&target)?;
+        let (name, _) = self.resolve_target(&target)?;
         let service = self
             .services
             .get(&name)
@@ -622,7 +432,7 @@ impl ManagerState {
         offset: u64,
         limit: u32,
     ) -> std::result::Result<Response, String> {
-        let (name, _, _) = self.resolve_target(&target)?;
+        let (name, _) = self.resolve_target(&target)?;
         let service = self
             .services
             .get(&name)
@@ -665,9 +475,7 @@ impl ManagerState {
         &mut self,
         directory: PathBuf,
         file: Option<PathBuf>,
-        workdir: Option<PathBuf>,
     ) -> std::result::Result<Response, String> {
-        let custom = file.is_some() || workdir.is_some();
         let source = match file {
             Some(path) => {
                 if !path.is_absolute() {
@@ -676,54 +484,50 @@ impl ManagerState {
                 let parent =
                     fs::canonicalize(path.parent().ok_or("configuration path must name a file")?)
                         .map_err(|error| error.to_string())?;
-                ServiceSource::File(
-                    parent.join(
-                        path.file_name()
-                            .ok_or("configuration path must name a file")?,
-                    ),
-                )
+                let file_path = parent.join(
+                    path.file_name()
+                        .ok_or("configuration path must name a file")?,
+                );
+                if !file_path.is_file() {
+                    return Err(format!(
+                        "configuration path is not a regular file: {}",
+                        file_path.display()
+                    ));
+                }
+                ServiceSource::File(file_path)
             }
             None => ServiceSource::Directory(
                 fs::canonicalize(&directory).map_err(|error| error.to_string())?,
             ),
         };
-        let workdir = workdir
-            .map(|path| {
-                crate::config::canonical_directory(&path).map_err(|error| error.to_string())
-            })
-            .transpose()?;
-        let definition = EnabledDefinition {
-            version: 1,
-            source,
-            workdir,
-        };
-        let service = definition.load(&self.base_environment)?;
+        let service =
+            load_source(&source, &self.base_environment).map_err(|error| error.to_string())?;
         let link = self.paths.registry_dir().join(&service.config.name);
-        if fs::symlink_metadata(&link).is_ok() {
+        if let Ok(metadata) = fs::symlink_metadata(&link) {
+            if !metadata.file_type().is_symlink() {
+                return Err(format!(
+                    "service name {:?} has a legacy non-symlink entry at {}; remove it and re-enable",
+                    service.config.name,
+                    link.display()
+                ));
+            }
             return Err(format!(
                 "service name {:?} is already enabled",
                 service.config.name
             ));
         }
-        if self.services.contains_key(&service.config.name)
-            || self
-                .paths
-                .transient_definition(&service.config.name)
-                .exists()
-            || fs::symlink_metadata(self.paths.run_definition(&service.config.name)).is_ok()
-        {
+        if self.services.contains_key(&service.config.name) {
             return Err(format!(
                 "service name {:?} is already managed",
                 service.config.name
             ));
         }
-        if custom {
-            definition.write(&link)?;
-        } else if let ServiceSource::Directory(directory) = &definition.source {
-            symlink(directory, &link)
-                .map_err(|error| format!("create enable link {}: {error}", link.display()))?;
-        }
-        if let Err(error) = self.ensure_service(service, ServiceKind::Enabled).await {
+        let target = match &source {
+            ServiceSource::Directory(path) | ServiceSource::File(path) => path,
+        };
+        symlink(target, &link)
+            .map_err(|error| format!("create enable link {}: {error}", link.display()))?;
+        if let Err(error) = self.ensure_service(service).await {
             return match fs::remove_file(&link) {
                 Ok(()) => Err(error),
                 Err(rollback_error) => Err(format!(
@@ -732,97 +536,20 @@ impl ManagerState {
                 )),
             };
         }
-        info!(path = %directory.display(), "service enabled");
-        Ok(Response::Ok)
-    }
-
-    async fn run_service(&mut self, spec: RunSpec) -> std::result::Result<Response, String> {
-        let restart = RestartPolicy::parse(&spec.restart)
-            .ok_or_else(|| format!("invalid restart policy {:?}", spec.restart))?;
-        if spec.argv.first().is_none_or(String::is_empty) {
-            return Err("run service program must not be empty".to_owned());
-        }
-        let directory = PathBuf::from(&spec.directory);
-        if !directory.exists() {
-            return Err(format!(
-                "service directory does not exist: {}",
-                directory.display()
-            ));
-        }
-        if !directory.is_dir() {
-            return Err(format!(
-                "service directory is not a directory: {}",
-                directory.display()
-            ));
-        }
-        let directory = fs::canonicalize(directory).map_err(|error| error.to_string())?;
-        let config = ServiceConfig {
-            cwd: None,
-            name: spec.name,
-            command: shell_command(&spec.argv),
-            tty: spec.tty,
-            sync_rows_cols: spec.sync_rows_cols,
-            no_new_privileges: spec.no_new_privileges,
-            restart,
-            persist_logs: spec.persist_logs,
-            log_max_bytes: spec.log_max_bytes,
-            log_max_files: spec.log_max_files,
-            env: spec.env,
-        };
-        config.validate().map_err(|error| error.to_string())?;
-        if self.services.contains_key(&config.name)
-            || fs::symlink_metadata(self.paths.registry_dir().join(&config.name)).is_ok()
-            || self.paths.transient_definition(&config.name).exists()
-            || fs::symlink_metadata(self.paths.run_definition(&config.name)).is_ok()
-        {
-            return Err(format!("service name {:?} is already managed", config.name));
-        }
-        let mut environment = self.base_environment.clone();
-        for (key, value) in &config.env {
-            environment.insert(key.clone(), value.clone());
-        }
-        let service = LoadedService {
-            config_file: None,
-            directory,
-            config,
-            environment,
-        };
-        let name = service.config.name.clone();
-        let launch = LaunchSpec::from_loaded(&service);
-        write_run_definition(&self.paths, &name, &launch)?;
-        if let Err(error) = self.ensure_service(service, ServiceKind::Run).await {
-            self.cleanup_transient_runner(&name).await;
-            fs::remove_file(self.paths.run_definition(&name))
-                .map_err(|rollback| format!("{error}; cannot remove run definition: {rollback}"))?;
-            return Err(error);
-        }
-        info!(service = %name, "run service started");
+        info!(path = %target.display(), "service enabled");
         Ok(Response::Ok)
     }
 
     async fn disable(&mut self, target: Target) -> std::result::Result<Response, String> {
-        let (name, _, kind) = self.resolve_target(&target)?;
+        let (name, _) = self.resolve_target(&target)?;
         let socket = self
             .services
             .get(&name)
             .map(|service| service.runner_socket.clone())
             .ok_or_else(|| format!("service {name:?} is not managed"))?;
         stop_runner(&socket, &name).await?;
-        match kind {
-            ServiceKind::Enabled => {
-                let link = self.paths.registry_dir().join(&name);
-                fs::remove_file(&link).map_err(|error| format!("remove enable link: {error}"))?;
-            }
-            ServiceKind::Run => {
-                let path = self.paths.run_definition(&name);
-                match fs::remove_file(&path) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(format!("remove run definition: {error}")),
-                }
-                remove_transient_files(&self.paths, &name);
-            }
-        }
+        let link = self.paths.registry_dir().join(&name);
+        fs::remove_file(&link).map_err(|error| format!("remove enable link: {error}"))?;
         if let Some(service) = self.services.remove(&name) {
             service.watcher.abort();
         }
@@ -832,11 +559,11 @@ impl ManagerState {
     }
 
     async fn stop_service(&mut self, target: Target) -> Result<Response, String> {
-        let (name, _, kind) = self.resolve_target(&target)?;
+        let (name, _) = self.resolve_target(&target)?;
         let service = self.services[&name].definition.clone();
         let socket = self.ensure_runner_socket(&name).await?;
         let status = self.fetch_runner_status(&socket, &name).await?;
-        require_start_stop(&name, kind, &status)?;
+        require_start_stop(&name, &status)?;
         if status.spec.is_none() {
             self.runner_ok(
                 &socket,
@@ -852,7 +579,7 @@ impl ManagerState {
                 .await?;
         }
         let status = self.fetch_runner_status(&socket, &name).await?;
-        self.track_service(service, kind, socket, status)?;
+        self.track_service(service, socket, status)?;
         Ok(Response::Ok)
     }
 
@@ -861,11 +588,11 @@ impl ManagerState {
         target: Target,
         start_only: bool,
     ) -> std::result::Result<Response, String> {
-        let (name, _, kind) = self.resolve_target(&target)?;
+        let (name, _) = self.resolve_target(&target)?;
         if start_only {
             let socket = self.ensure_runner_socket(&name).await?;
             let status = self.fetch_runner_status(&socket, &name).await?;
-            require_start_stop(&name, kind, &status)?;
+            require_start_stop(&name, &status)?;
             if matches!(
                 status.state,
                 RunnerServiceState::Starting
@@ -876,24 +603,15 @@ impl ManagerState {
                 return Ok(Response::Ok);
             }
         }
-        let service = match kind {
-            ServiceKind::Enabled => {
-                let service = EnabledDefinition::read(&self.paths.registry_dir().join(&name))?
-                    .load(&self.base_environment)?;
-                if service.config.name != name {
-                    return Err(format!(
-                        "start/restart cannot rename enabled service from {name:?} to {:?}; disable it first",
-                        service.config.name
-                    ));
-                }
-                service
-            }
-            ServiceKind::Run => self
-                .services
-                .get(&name)
-                .map(|service| service.definition.clone())
-                .ok_or_else(|| format!("service {name:?} is not managed"))?,
-        };
+        let source = read_enabled_source(&self.paths.registry_dir().join(&name))?;
+        let service =
+            load_source(&source, &self.base_environment).map_err(|error| error.to_string())?;
+        if service.config.name != name {
+            return Err(format!(
+                "start/restart cannot rename enabled service from {name:?} to {:?}; disable it first",
+                service.config.name
+            ));
+        }
         let socket = self.ensure_runner_socket(&name).await?;
         let spec = LaunchSpec::from_loaded(&service);
         let log_directory = self.paths.logs_dir().join(&name).display().to_string();
@@ -910,15 +628,12 @@ impl ManagerState {
         };
         self.runner_ok(&socket, &name, request).await?;
         let status = self.fetch_runner_status(&socket, &name).await?;
-        self.track_service(service, kind, socket, status)?;
+        self.track_service(service, socket, status)?;
         info!(service = %name, "service restarted");
         Ok(Response::Ok)
     }
 
-    fn resolve_target(
-        &self,
-        target: &Target,
-    ) -> std::result::Result<(String, PathBuf, ServiceKind), String> {
+    fn resolve_target(&self, target: &Target) -> std::result::Result<(String, PathBuf), String> {
         match target {
             Target::Name(name) => {
                 validate_target_name(name)?;
@@ -926,11 +641,7 @@ impl ManagerState {
                     .services
                     .get(name)
                     .ok_or_else(|| format!("service {name:?} is not managed"))?;
-                Ok((
-                    name.clone(),
-                    service.definition.directory.clone(),
-                    service.kind,
-                ))
+                Ok((name.clone(), service.definition.directory.clone()))
             }
             Target::Directory(directory) => {
                 let directory = fs::canonicalize(directory).map_err(|error| error.to_string())?;
@@ -941,8 +652,7 @@ impl ManagerState {
                     .map(|(name, _)| name.clone());
                 let name = crate::client::unique_service_name_for_directory(names, &directory)
                     .map_err(|error| error.to_string())?;
-                let kind = self.services[&name].kind;
-                Ok((name, directory, kind))
+                Ok((name, directory))
             }
         }
     }
@@ -1084,8 +794,7 @@ impl ManagerState {
                     return;
                 }
                 let definition = service.definition.clone();
-                let kind = service.kind;
-                match self.ensure_service(definition, kind).await {
+                match self.ensure_service(definition).await {
                     Ok(()) => warn!(service = %name, "recreated unavailable runner"),
                     Err(recovery_error) => {
                         warn!(service = %name, %error, %recovery_error, "runner unavailable");
@@ -1111,8 +820,7 @@ impl ManagerState {
             }
             if self.services.contains_key(&name)
                 || fs::symlink_metadata(self.paths.registry_dir().join(&name)).is_ok()
-                || self.paths.transient_definition(&name).is_file()
-                || self.paths.run_definition(&name).is_file()
+                || has_legacy_run_artifact(&self.paths, &name)
             {
                 continue;
             }
@@ -1136,7 +844,6 @@ impl ManagerState {
                     .map(|path| path.display().to_string()),
                 name: service.definition.config.name.clone(),
                 directory: service.definition.directory.display().to_string(),
-                kind: service.kind,
                 state: public_service_state(&service.status.state),
                 pid: service.status.pid,
                 tty: service.definition.config.tty,
@@ -1149,102 +856,15 @@ impl ManagerState {
         services.sort_by(|left, right| left.name.cmp(&right.name));
         services
     }
-
-    async fn cleanup_transient_runner(&self, name: &str) {
-        let socket = self.paths.runner_socket(name);
-        if socket.exists() || runner_identity_alive(&self.paths.runner_metadata(name)) {
-            if let Err(error) = stop_runner(&socket, name).await {
-                warn!(service = %name, %error, "cannot stop discarded transient runner");
-                if runner_identity_alive(&self.paths.runner_metadata(name)) {
-                    return;
-                }
-            }
-        }
-        remove_transient_files(&self.paths, name);
-        remove_stale_runner_files(&self.paths, name);
-        let _ = fs::remove_dir(self.paths.runner_dir(name));
-    }
 }
 
-fn require_start_stop(name: &str, kind: ServiceKind, status: &RunnerStatus) -> Result<(), String> {
+fn require_start_stop(name: &str, status: &RunnerStatus) -> Result<(), String> {
     if status.supports_start_stop {
         return Ok(());
     }
-    let recreate = match kind {
-        ServiceKind::Enabled => {
-            "enable it again with its original configuration source and working-directory override"
-        }
-        ServiceKind::Run => "run it again with its original command, options and environment",
-    };
     Err(format!(
-        "service {name:?} uses an older runner without start/stop support; disable it, then {recreate}. This stops the service and discards its in-memory history; persistent logs are retained"
+        "service {name:?} uses an older runner without start/stop support; disable it, then enable it again. This stops the service and discards its in-memory history; persistent logs are retained"
     ))
-}
-
-fn shell_command(argv: &[String]) -> String {
-    argv.iter()
-        .map(|argument| format!("'{}'", argument.replace('\'', "'\\''")))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn write_run_definition(paths: &ServedPaths, name: &str, spec: &LaunchSpec) -> Result<(), String> {
-    validate_target_name(name)?;
-    let directory = paths.run_registry_dir();
-    fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
-    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))
-        .map_err(|error| error.to_string())?;
-    let path = paths.run_definition(name);
-    // A previous interrupted migration may already have published this exact definition.
-    if fs::symlink_metadata(&path).is_ok() {
-        let existing = read_run_definition(&path)?;
-        return if existing.spec == *spec {
-            Ok(())
-        } else {
-            Err("conflicting run definition".to_owned())
-        };
-    }
-    let temporary = directory.join(format!(".{name}.{}.tmp", rand::random::<u64>()));
-    let result = (|| -> Result<(), String> {
-        let definition = RunDefinition {
-            version: RUN_DEFINITION_VERSION,
-            spec: spec.clone(),
-        };
-        let bytes = serde_json::to_vec_pretty(&definition).map_err(|error| error.to_string())?;
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary)
-            .map_err(|error| error.to_string())?;
-        file.write_all(&bytes).map_err(|error| error.to_string())?;
-        file.sync_all().map_err(|error| error.to_string())?;
-        fs::hard_link(&temporary, &path).map_err(|error| error.to_string())?;
-        Ok(())
-    })();
-    let _ = fs::remove_file(&temporary);
-    result
-}
-
-fn read_run_definition(path: &Path) -> Result<RunDefinition, String> {
-    let definition: RunDefinition = serde_json::from_slice(
-        &fs::read(path)
-            .map_err(|error| format!("read run definition {}: {error}", path.display()))?,
-    )
-    .map_err(|error| format!("decode run definition {}: {error}", path.display()))?;
-    if definition.version != RUN_DEFINITION_VERSION {
-        return Err(format!(
-            "unsupported run definition version {}",
-            definition.version
-        ));
-    }
-    Ok(definition)
-}
-
-fn remove_transient_files(paths: &ServedPaths, name: &str) {
-    let path = paths.transient_definition(name);
-    let _ = fs::remove_file(&path);
-    let _ = fs::remove_file(path.with_extension("json.tmp"));
 }
 
 fn public_service_state(state: &RunnerServiceState) -> PublicServiceState {
@@ -1294,7 +914,6 @@ async fn stop_all_runners(paths: &ServedPaths) -> Result<(), String> {
         let socket = paths.runner_socket(&name);
         let metadata = paths.runner_metadata(&name);
         if !socket.exists() && !runner_identity_alive(&metadata) {
-            remove_transient_files(paths, &name);
             remove_stale_runner_files(paths, &name);
             let _ = fs::remove_dir(paths.runner_dir(&name));
             continue;
@@ -1302,7 +921,6 @@ async fn stop_all_runners(paths: &ServedPaths) -> Result<(), String> {
         if let Err(error) = stop_runner(&socket, &name).await {
             if !runner_identity_alive(&metadata) {
                 remove_stale_runner_files(paths, &name);
-                remove_transient_files(paths, &name);
                 let _ = fs::remove_dir(paths.runner_dir(&name));
                 continue;
             }
@@ -1312,7 +930,6 @@ async fn stop_all_runners(paths: &ServedPaths) -> Result<(), String> {
             }
             continue;
         }
-        remove_transient_files(paths, &name);
         for _ in 0..RUNNER_START_ATTEMPTS {
             if !socket.exists() {
                 break;
@@ -1429,7 +1046,7 @@ pub async fn request_relinquish(paths: ServedPaths) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use crate::config::ServiceConfig;
     use tempfile::tempdir;
 
     #[tokio::test]
@@ -1500,7 +1117,6 @@ mod tests {
                     config,
                     environment: Default::default(),
                 },
-                kind: ServiceKind::Enabled,
                 runner_socket: socket,
                 status,
                 watcher_generation: 1,
@@ -1526,108 +1142,40 @@ mod tests {
     }
 
     #[test]
-    fn enabled_definition_does_not_replace_existing_registrations() {
+    fn enabled_source_accepts_directory_and_file_symlinks_only() {
         let root = tempdir().unwrap();
-        let path = root.path().join("api");
-        let definition = EnabledDefinition {
-            version: 1,
-            source: ServiceSource::File(root.path().join("api.custom")),
-            workdir: Some(root.path().to_owned()),
-        };
-        definition.write(&path).unwrap();
-        let original = fs::read(&path).unwrap();
-        assert!(definition.write(&path).is_err());
-        assert_eq!(fs::read(&path).unwrap(), original);
-        let loaded = EnabledDefinition::read(&path).unwrap();
-        assert_eq!(loaded.workdir, definition.workdir);
-        fs::remove_file(&path).unwrap();
-        let missing = root.path().join("missing");
-        symlink(&missing, &path).unwrap();
-        assert!(definition.write(&path).is_err());
-        assert_eq!(fs::read_link(&path).unwrap(), missing);
-        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
-        fs::remove_file(&path).unwrap();
-        fs::write(&path, original).unwrap();
-        let mut value: serde_json::Value =
-            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        value["version"] = 999.into();
-        fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
-        assert!(EnabledDefinition::read(&path).is_err());
-    }
+        let service_dir = root.path().join("service");
+        fs::create_dir(&service_dir).unwrap();
+        let config_file = root.path().join("api.custom");
+        fs::write(&config_file, "{name:'api', command:'true'}").unwrap();
 
-    #[test]
-    fn shell_command_preserves_argv_without_shell_expansion() {
-        let command = shell_command(&[
-            "printf".to_owned(),
-            "<%s>|<%s>|<%s>|<%s>".to_owned(),
-            "hello world".to_owned(),
-            "single'quote".to_owned(),
-            "$HOME".to_owned(),
-            "; echo injected".to_owned(),
-        ]);
-        let output = std::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg(command)
-            .output()
-            .expect("execute quoted argv");
-        assert!(output.status.success());
+        let dir_link = root.path().join("dir-link");
+        symlink(&service_dir, &dir_link).unwrap();
         assert_eq!(
-            output.stdout,
-            b"<hello world>|<single'quote>|<$HOME>|<; echo injected>"
+            read_enabled_source(&dir_link).unwrap(),
+            ServiceSource::Directory(fs::canonicalize(&service_dir).unwrap())
         );
-    }
 
-    #[test]
-    fn run_definition_is_private_idempotent_and_rejects_conflicting_records() {
-        let root = tempdir().expect("tempdir");
-        let paths = ServedPaths::from_home(root.path());
-        let service = LoadedService {
-            config_file: None,
-            directory: root.path().to_path_buf(),
-            config: ServiceConfig {
-                cwd: None,
-                name: "temporary".to_owned(),
-                command: "'true'".to_owned(),
-                tty: true,
-                sync_rows_cols: true,
-                no_new_privileges: true,
-                restart: RestartPolicy::Never,
-                persist_logs: false,
-                log_max_bytes: 1024,
-                log_max_files: 3,
-                env: Default::default(),
-            },
-            environment: Default::default(),
-        };
-        let spec = LaunchSpec::from_loaded(&service);
-
-        write_run_definition(&paths, "temporary", &spec).expect("write definition");
-        let path = paths.run_definition("temporary");
-        let restored = read_run_definition(&path).expect("read definition");
-
-        assert_eq!(restored.spec, spec);
-        let original = fs::read(&path).unwrap();
-        write_run_definition(&paths, "temporary", &spec).unwrap();
-        let mut conflicting = spec.clone();
-        conflicting.config.command = "false".to_owned();
-        assert!(write_run_definition(&paths, "temporary", &conflicting).is_err());
-        assert_eq!(fs::read(&path).unwrap(), original);
-        assert_eq!(fs::read_dir(paths.run_registry_dir()).unwrap().count(), 1);
+        let file_link = root.path().join("file-link");
+        symlink(&config_file, &file_link).unwrap();
         assert_eq!(
-            fs::metadata(paths.run_registry_dir())
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o700
+            read_enabled_source(&file_link).unwrap(),
+            ServiceSource::File(fs::canonicalize(&config_file).unwrap())
         );
-        assert_eq!(
-            fs::metadata(path)
-                .expect("definition metadata")
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
+
+        let legacy_json = root.path().join("legacy");
+        fs::write(
+            &legacy_json,
+            r#"{"version":1,"source":{"kind":"file","path":"/tmp/api.json5"},"workdir":"/tmp"}"#,
+        )
+        .unwrap();
+        let error = read_enabled_source(&legacy_json).unwrap_err();
+        assert!(error.contains("legacy non-symlink"));
+        assert!(error.contains("cwd"));
+        assert!(legacy_json.is_file());
+
+        let dangling = root.path().join("dangling");
+        symlink(root.path().join("missing"), &dangling).unwrap();
+        assert!(read_enabled_source(&dangling).is_err());
     }
 }

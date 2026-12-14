@@ -22,7 +22,7 @@ pub(super) struct Failure {
 impl Document {
     pub fn success(data: Value) -> Self {
         Self {
-            schema_version: 2,
+            schema_version: 3,
             ok: true,
             data: Some(data),
             error: None,
@@ -30,7 +30,7 @@ impl Document {
     }
     pub fn failure(code: &'static str, message: String) -> Self {
         Self {
-            schema_version: 2,
+            schema_version: 3,
             ok: false,
             data: None,
             error: Some(Failure { code, message }),
@@ -43,7 +43,6 @@ pub(super) struct Service<'a> {
     name: &'a str,
     directory: &'a str,
     config_file: &'a Option<String>,
-    kind: &'static str,
     state: &'static str,
     pid: Option<u32>,
     tty: bool,
@@ -58,7 +57,6 @@ impl<'a> From<&'a ServiceInfo> for Service<'a> {
             name: &s.name,
             directory: &s.directory,
             config_file: &s.config_file,
-            kind: super::format_kind(&s.kind),
             state: super::format_state(&s.state),
             pid: s.pid,
             tty: s.tty,

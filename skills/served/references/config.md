@@ -41,14 +41,12 @@ The field defaults below apply when a configuration omits those fields.
 
 > Required, nonempty shell command executed by /bin/sh -c.
 > Real newlines and shell operators are allowed.
-> This differs from the original argument boundaries preserved by served run.
 
 **cwd**
 
 > Optional string or null.
 > Default: the configuration file's directory.
 > Relative values are resolved against that directory, not the caller or manager directory.
-> An enable --workdir override takes priority.
 
 **tty**
 
@@ -106,12 +104,11 @@ The field defaults below apply when a configuration omits those fields.
 
 The working directory is selected in this order:
 
-1.	The saved enable --workdir override.
-2.	The configuration's cwd value.
-3.	The configuration file's parent directory.
+1.	The configuration's cwd value.
+2.	The configuration file's parent directory.
 
-CLI relative file and directory paths use the invocation directory.
-Without --file, enable searches its --workdir directory, or the invocation directory if omitted.
+CLI relative file paths use the invocation directory.
+Without --file, enable searches the invocation directory.
 Configuration cwd does not affect configuration discovery.
 The final working directory must exist and be a directory.
 
@@ -122,43 +119,47 @@ Environment values are layered in this order, with later values winning:
 3.	The configuration env object.
 
 The project's .env is never read by served.
-A separate workdir does not move the .env.served lookup location.
-Run services ignore both configuration and dotenv files and apply only CLI --env overrides.
+Setting cwd does not move the .env.served lookup location.
 
 # REGISTRATION AND RELOAD
 
-Ordinary directory enable creates a symlink from the enabled registry to the configuration directory.
-The link target is not changed by cwd.
-Enables using --file or --workdir instead create a private JSON registration at the same registry path.
-It records version 1, source with kind directory or file and an absolute path, and a nullable
-workdir override.
-Older directory links remain supported without migration.
+Every entry in
+*~/.config/served/enabled/*
+is a symlink indexed by service name:
 
-Restart, start of a stopped service, and fresh manager startup load the registered source again.
+*	Ordinary directory enable creates a symlink to the configuration directory.
+	The link target is not changed by cwd.
+*	Explicit
+	**-f**, **-&#45;file**
+	enable creates a symlink directly to the selected configuration file.
+
+Restart, start of a stopped service, and fresh manager startup load the registered symlink target again.
 Adopting a manually stopped runner preserves its loaded definition until explicit start or restart.
-Directory sources perform default filename discovery again; explicit file sources keep the selected path.
-Working directory changes never change the configuration source.
-A saved CLI directory override survives restart and recovery.
-Disable and enable again to replace or remove that override; served does not rewrite the configuration.
+Directory links perform default filename discovery again; file links keep the selected path.
+Working directory changes via
+**cwd**
+take effect on restart without re-registering the service.
 
 Editing a configuration does not immediately change a running process.
 Apply it with served restart and verify state and output.
 The manager validates the new definition before stopping the old process.
 
+Legacy non-symlink files in
+*~/.config/served/enabled/*,
+definitions in
+*~/.config/served/run/*,
+and
+*transient.json*
+files from older releases are ignored with a warning and left untouched on disk without affecting
+valid symlinked services.
+
 # FILES
 
 *~/.config/served/enabled/*
 
-> Per-user enabled registrations, indexed by service name.
-> Read an ordinary symlink to locate its configuration directory; a regular JSON record stores its source.
+> Per-user enabled registrations, indexed by service name as symlinks pointing to either a service
+> directory or an explicit configuration file.
 > Use lifecycle commands to manage registrations.
-
-*~/.config/served/run/*
-
-> Persistent command-defined registrations, indexed by service name with a .json suffix.
-> Records contain version 1 and a launch spec with the original environment snapshot.
-> Directory permissions are 0700 and file permissions are 0600.
-> Shutdown preserves these records; disable removes them.
 
 *~/.local/state/served/logs/*
 
@@ -167,7 +168,7 @@ The manager validates the new definition before stopping the old process.
 
 *~/.local/state/served/runtime/*
 
-> Private manager and runner sockets, metadata, and legacy temporary definitions awaiting migration.
+> Private manager and runner sockets and metadata.
 > These are runtime implementation files, not project configuration.
 
 # EXAMPLES
@@ -188,8 +189,9 @@ The manager validates the new definition before stopping the old process.
 
 # COMPATIBILITY
 
-Independent configuration paths and working directories require served 0.9.0 or later.
-Client and manager must agree on the manager protocol version (v11 for per-service noNewPrivileges).
+Symlink-only registry entries (directory or explicit file) and removal of served run / enable --workdir
+use manager protocol v12 and CLI JSON schema v3.
+Client and manager must agree on the manager protocol version.
 Runner protocol v1 remains compatible with existing runners.
 Use the official installation upgrade path when updating an installed manager.
 
@@ -197,4 +199,4 @@ Use the official installation upgrade path when updating an installed manager.
 
 [served(1)](cli.md)
 
-served - September 23, 2026
+served - December 14, 2026

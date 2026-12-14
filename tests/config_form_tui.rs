@@ -452,9 +452,9 @@ fn actions_edit_uses_registered_file_and_save_exit_returns_to_actions() {
     let dir = test_directory();
     fs::create_dir(dir.path().join("configs")).unwrap();
     let file = dir.path().join("configs/service.json5");
-    fs::write(&file, "{name:'api',command:'exec sleep 300'}").unwrap();
+    fs::write(&file, "{name:'api',cwd:'..',command:'exec sleep 300'}").unwrap();
     let manager = Manager::start(dir.path());
-    manager.ok(&["enable", "-f", "configs/service.json5", "--workdir", "."]);
+    manager.ok(&["enable", "-f", "configs/service.json5"]);
     let pid = manager.pid();
     let mut session = Session::start(dir.path(), &[]);
     session.wait("api");

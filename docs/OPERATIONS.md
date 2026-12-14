@@ -13,8 +13,8 @@ that user's normal `HOME`:
 served daemon
 ```
 
-- `served shutdown`, `SIGTERM`, or `SIGINT` stops it gracefully along with all runners. Enabled and
-  run registrations are kept for the next start.
+- `served shutdown`, `SIGTERM`, or `SIGINT` stops it gracefully along with all runners. Enabled
+  registrations are kept for the next start.
 - `served daemon --handoff` replaces the running manager with the requesting executable and keeps
   runners and service PIDs.
 - `served daemon --relinquish` exits the manager with status 75 and keeps runners for another
@@ -108,7 +108,7 @@ glibc + systemd (and macOS launchd) only.
 - Each service has its own runner under `$HOME/.local/state/served/runtime/runners/<name>/`. The
   runner owns the process, PTY, log cache, restart state, and crash-loop window, so a manager crash
   does not stop the service.
-- After an unexpected manager restart, the manager scans enabled and run registrations, adopts live
+- After an unexpected manager restart, the manager scans enabled symlink registrations, adopts live
   runners without restarting them, and recreates services whose runners are missing.
 - Each service runs in its own process group. Stopping sends `SIGTERM` to the group, then `SIGKILL`
   after a timeout, and confirms the leader was reaped. A failed stop or restart returns an error. A
@@ -121,25 +121,26 @@ glibc + systemd (and macOS launchd) only.
 `served stop` cancels automatic restarts, even with `restart: "always"`, and keeps the registration,
 runner, and history. The stop survives handoff, relinquish, and manager crash recovery while the
 runner is alive. There is no durable stop flag: after a normal shutdown and fresh start, or a host
-reboot, enabled and run services start again. Use `served disable` to prevent that.
+reboot, enabled services start again. Use `served disable` to prevent that.
 
-### Run services
+### Registry format and legacy upgrades
 
-`served run` definitions are stored privately in `$HOME/.config/served/run/<name>.json` with the
-original command, working directory, options, and full environment snapshot. They are restored on the
-next manager start, even with `--restart never` (that option only controls restarts after the program
-exits). A missing working directory or a startup failure keeps the record for a later start.
-`served disable` removes the definition and keeps persistent logs.
+`~/.config/served/enabled/<name>` is always a symlink:
 
-During an upgrade, legacy temporary run records whose runners are still alive are migrated without
-changing the service PIDs. Records without a live runner are discarded. A failed migration keeps the
-old record and process, reports an error, and is retried on the next manager start.
+- `served enable` links to the service directory (loading `.served.json5` or deprecated `.served.json`).
+- `served enable -f <path>` links directly to the explicit configuration file.
 
-### Registry format
+Working directories are always configured via `cwd` inside the configuration file (defaulting to the
+configuration file's directory).
 
-An ordinary `served enable` creates the symlink `~/.config/served/enabled/<name>`, which points to the
-project directory. An enable with `-f` or `--workdir` writes a private, versioned JSON record at the
-same path instead. Existing links need no migration.
+Legacy registrations from earlier versions — non-symlink JSON files under `~/.config/served/enabled/`,
+definitions under `~/.config/served/run/`, and `runners/<name>/transient.json` — are **ignored with
+a warning** and left untouched on disk without affecting valid symlinked services. Both `install.sh`
+and `install-macos.sh` print a prominent notice when any legacy records are detected. To migrate:
+
+1. For legacy non-symlink files in `enabled/`: set `cwd` inside the service's configuration file,
+   remove the old file, and run `served enable [-f <path>]`.
+2. For legacy `run/` definitions: create a `.served.json5` file and register it with `served enable`.
 
 ## Logs
 
@@ -174,8 +175,7 @@ closes, attach reports the original error and does not retry.
 
 ## Compatibility
 
-Client and manager use manager protocol v11. Runner protocol v1 stays compatible with existing
-runners. A handoff can keep an older runner that does not support `start`/`stop`. Those commands then
-return an error and leave it unchanged. To upgrade such a service, disable it and enable it again
-with its original configuration source and `--workdir`, or recreate the run service with its original
-arguments and environment. In-memory history is lost; persistent logs remain.
+Client and manager use manager protocol v12 (CLI JSON schema v3). Runner protocol v1 stays compatible
+with existing runners. A handoff can keep an older runner that does not support `start`/`stop`. Those
+commands then return an error and leave it unchanged. To upgrade such a service, disable it and enable
+it again. In-memory history is lost; persistent logs remain.

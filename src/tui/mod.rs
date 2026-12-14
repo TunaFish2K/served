@@ -35,7 +35,7 @@ use model::{Notice, Tone};
 use view::{draw_history_content, draw_history_list, draw_main, draw_reader};
 
 #[cfg(test)]
-use crate::protocol::{ServiceInfo, ServiceKind, ServiceState};
+use crate::protocol::{ServiceInfo, ServiceState};
 #[cfg(test)]
 use view::history_position;
 
@@ -609,7 +609,6 @@ mod tests {
             config_file: Some("/tmp/api/.served.json5".into()),
             name: "api".to_owned(),
             directory: "/tmp/api".to_owned(),
-            kind: ServiceKind::Enabled,
             state: ServiceState::Running,
             pid: Some(42),
             tty,
@@ -676,14 +675,13 @@ mod tests {
     }
 
     #[test]
-    fn edit_action_preserves_disabled_temporary_entry() {
+    fn edit_action_preserves_disabled_entry_when_config_file_is_missing() {
         let mut ui = MainUi::default();
         ui.refresh(vec![service_info(false)]);
         assert_eq!(
             ui.key(KeyCode::Char('e'), false, 10),
             Intent::Act(ServiceAction::Edit, "api".into())
         );
-        ui.services[0].kind = ServiceKind::Run;
         ui.services[0].config_file = None;
         ui.page = model::Page::Actions {
             selected: 4,
@@ -802,7 +800,7 @@ mod tests {
                 "served",
                 "api",
                 "running",
-                "enabled",
+                "/tmp/api",
                 "/ find",
                 "enter open",
                 "? help",
@@ -895,7 +893,7 @@ mod tests {
         terminal
             .draw(|frame| draw_main(frame, &mut ui, ""))
             .unwrap();
-        assert!(buffer_text(&terminal).contains("enabled"));
+        assert!(buffer_text(&terminal).contains("project-end"));
         assert!(matches!(ui.page, model::Page::Actions { selected: 6, .. }));
         assert_selected(&terminal, "Disable");
     }
@@ -1029,7 +1027,6 @@ mod tests {
                     assert!(line.ends_with("终e\u{301}"));
                 }
                 assert!(text.lines().nth(3).unwrap().contains("Attach"));
-                assert!(text.contains("enabled"));
                 assert!(text.contains("enter select   ? help   esc/q back"));
                 let margin = if width < 80 { 1 } else { 2 };
                 let cell = &terminal.backend().buffer()[(margin, 2)];
@@ -1344,7 +1341,7 @@ mod tests {
                     assert!(!body.contains("/projects"));
                 }
                 assert!(!body.contains("enabled"));
-                assert!(lines[3 + rows..].join("\n").contains("enabled"));
+                assert!(lines[3 + rows..].join("\n").contains("api"));
                 if name == "confirm" {
                     assert!(body.contains("Stops and unregisters service."));
                     assert_selected(&terminal, "Cancel");
@@ -1395,13 +1392,9 @@ mod tests {
                         "progress" => "starting api...",
                         "success" => "started api",
                         "offline" => "Manager",
-                        _ => "enabled",
+                        _ => "/projects/api",
                     };
-                    assert_eq!(
-                        text.matches(expected).count(),
-                        1,
-                        "{name}/{state}/{width}: {text}"
-                    );
+                    assert!(text.contains(expected), "{name}/{state}/{width}: {text}");
                     if state == "offline" {
                         assert_eq!(ui.key(KeyCode::Char('s'), false, rows), Intent::None);
                         export_page(&terminal, &format!("{name}-offline"));
@@ -1506,7 +1499,7 @@ mod tests {
         let help = ui.help.as_ref().unwrap();
         assert!(help.content.contains(&full_path));
         assert!(help.content.contains(&full_name));
-        assert!(help.content.contains("Type: enabled"));
+        assert!(!help.content.contains("Type:"));
         ui.key(KeyCode::End, false, 3);
         terminal
             .draw(|frame| draw_main(frame, &mut ui, ""))
@@ -2012,47 +2005,27 @@ mod tests {
     }
 
     #[test]
-    fn footer_preserves_path_suffix_and_service_kind() {
-        for kind in [
-            crate::protocol::ServiceKind::Enabled,
-            crate::protocol::ServiceKind::Run,
-        ] {
-            for width in [40, 54, 80, 120] {
-                let mut terminal = Terminal::new(TestBackend::new(width, 10)).unwrap();
-                let mut ui = MainUi::default();
-                let mut service = service_info(false);
-                service.kind = kind;
-                service.directory = format!("/{}终e\u{301}", "项目/".repeat(40));
-                ui.refresh(vec![service]);
-                terminal
-                    .draw(|frame| draw_main(frame, &mut ui, ""))
-                    .unwrap();
-                let text = buffer_text(&terminal);
-                let label = if kind == crate::protocol::ServiceKind::Enabled {
-                    "enabled"
-                } else {
-                    "run"
-                };
-                assert!(text.contains(&format!("终e\u{301} · {label}")), "{text}");
-                assert!(text.contains("/ find   enter open   ? help   q quit"));
-            }
+    fn footer_preserves_path_suffix() {
+        for width in [40, 54, 80, 120] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 10)).unwrap();
+            let mut ui = MainUi::default();
+            let mut service = service_info(false);
+            service.directory = format!("/{}终e\u{301}", "项目/".repeat(40));
+            ui.refresh(vec![service]);
+            terminal
+                .draw(|frame| draw_main(frame, &mut ui, ""))
+                .unwrap();
+            let text = buffer_text(&terminal);
+            assert!(text.contains("终e\u{301}"), "{text}");
+            assert!(text.contains("/ find   enter open   ? help   q quit"));
         }
     }
 
-    fn named_service(
-        name: &str,
-        directory: &str,
-        state: ServiceState,
-        kind: ServiceKind,
-    ) -> ServiceInfo {
+    fn named_service(name: &str, directory: &str, state: ServiceState) -> ServiceInfo {
         let mut service = service_info(false);
         service.name = name.to_owned();
         service.directory = directory.to_owned();
         service.state = state;
-        service.kind = kind;
-        if kind == ServiceKind::Run {
-            service.config_file = None;
-        }
         service
     }
 
@@ -2060,53 +2033,37 @@ mod tests {
     fn search_filters_by_name_path_fuzzy_and_tokens_and_keeps_layout_steady() {
         let mut ui = MainUi::default();
         ui.refresh(vec![
-            named_service(
-                "caddy",
-                "/srv/caddy",
-                ServiceState::Running,
-                ServiceKind::Enabled,
-            ),
+            named_service("caddy", "/srv/caddy", ServiceState::Running),
             named_service(
                 "collins-dictionary-mcp",
                 "/srv/dictionary-mcp",
                 ServiceState::Running,
-                ServiceKind::Enabled,
             ),
             named_service(
                 "deepseek-harness",
                 "/srv/deepseek-harness/workspaces",
                 ServiceState::Running,
-                ServiceKind::Enabled,
             ),
             named_service(
                 "deepseek-harness-gateway",
                 "/srv/deepseek-harness/workspaces",
                 ServiceState::Failed,
-                ServiceKind::Enabled,
             ),
             named_service(
                 "infalsus-gallery-watchdog",
                 "/srv/infalsus-gallery",
                 ServiceState::Running,
-                ServiceKind::Enabled,
             ),
             named_service(
                 "oxford-dictionary-mcp",
                 "/srv/dictionary-mcp",
                 ServiceState::Stopped,
-                ServiceKind::Enabled,
             ),
-            named_service(
-                "prv1-webhook",
-                "/srv/prv1-webhook",
-                ServiceState::Running,
-                ServiceKind::Run,
-            ),
+            named_service("prv1-webhook", "/srv/prv1-webhook", ServiceState::Running),
             named_service(
                 "story-search",
                 "/srv/story-search",
                 ServiceState::Restarting,
-                ServiceKind::Enabled,
             ),
         ]);
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
@@ -2156,7 +2113,7 @@ mod tests {
         assert_eq!(ui.visible_indices().len(), 8);
         assert_eq!(ui.key(KeyCode::Esc, false, 16), Intent::Quit);
 
-        // Fuzzy subsequence, path match, state:/kind: tokens, and empty-match state.
+        // Fuzzy subsequence, path match, state: tokens, and empty-match state.
         ui.key(KeyCode::Char('/'), false, 16);
         for c in "dhg".chars() {
             ui.key(KeyCode::Char(c), false, 16);
@@ -2173,12 +2130,6 @@ mod tests {
             ui.key(KeyCode::Char(c), false, 16);
         }
         assert_eq!(ui.visible_indices().len(), 2);
-
-        ui.key_event(KeyCode::Char('u'), KeyModifiers::CONTROL, false, 16);
-        for c in "kind:run".chars() {
-            ui.key(KeyCode::Char(c), false, 16);
-        }
-        assert_eq!(ui.selected_service().unwrap().name, "prv1-webhook");
 
         ui.key_event(KeyCode::Char('u'), KeyModifiers::CONTROL, false, 16);
         for c in "state:issues".chars() {
@@ -2229,7 +2180,6 @@ mod tests {
                     &format!("service-{i:02}"),
                     &format!("/srv/service-{i:02}"),
                     state,
-                    ServiceKind::Enabled,
                 )
             })
             .collect();
@@ -2269,30 +2219,10 @@ mod tests {
     fn state_filter_sort_order_and_subpage_stability() {
         let mut ui = MainUi::default();
         ui.refresh(vec![
-            named_service(
-                "alpha",
-                "/srv/alpha",
-                ServiceState::Running,
-                ServiceKind::Enabled,
-            ),
-            named_service(
-                "beta",
-                "/srv/beta",
-                ServiceState::Stopped,
-                ServiceKind::Enabled,
-            ),
-            named_service(
-                "gamma",
-                "/srv/gamma",
-                ServiceState::Failed,
-                ServiceKind::Enabled,
-            ),
-            named_service(
-                "delta",
-                "/srv/delta",
-                ServiceState::Restarting,
-                ServiceKind::Enabled,
-            ),
+            named_service("alpha", "/srv/alpha", ServiceState::Running),
+            named_service("beta", "/srv/beta", ServiceState::Stopped),
+            named_service("gamma", "/srv/gamma", ServiceState::Failed),
+            named_service("delta", "/srv/delta", ServiceState::Restarting),
         ]);
         // Sort by state puts failed, restarting, running, stopped in order while keeping selection on alpha.
         ui.key(KeyCode::Char('o'), false, 10);
@@ -2339,21 +2269,15 @@ mod tests {
     }
 
     #[test]
-    fn wide_list_shows_inline_paths_and_run_badge_while_narrow_hides_them() {
+    fn wide_list_shows_inline_paths_while_narrow_hides_them() {
         let mut ui = MainUi::default();
         ui.refresh(vec![
             named_service(
                 "infalsus-gallery-watchdog",
                 "/srv/infalsus-gallery",
                 ServiceState::Running,
-                ServiceKind::Enabled,
             ),
-            named_service(
-                "scratch-worker",
-                "/srv/scratch",
-                ServiceState::Running,
-                ServiceKind::Run,
-            ),
+            named_service("scratch-worker", "/srv/scratch", ServiceState::Running),
         ]);
         let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
         terminal
@@ -2363,7 +2287,8 @@ mod tests {
         // Full 25-char name fits without truncation on wide screen.
         assert!(wide.contains("infalsus-gallery-watchdog"));
         assert!(wide.contains("/srv/infalsus-gallery"));
-        assert!(wide.contains("/srv/scratch · run"));
+        assert!(wide.contains("/srv/scratch"));
+        assert!(!wide.contains(" · run"));
         // Highlight ends after state text and does not cover inline path.
         let buf = terminal.backend().buffer();
         let path_col = wide.lines().nth(3).unwrap().find("/srv/").unwrap() as u16;
@@ -2386,7 +2311,7 @@ mod tests {
         let narrow = buffer_text(&terminal);
         let body_line = narrow.lines().nth(3).unwrap();
         assert!(!body_line.contains("/srv/"));
-        assert!(narrow.contains("enabled"));
+        assert!(narrow.contains("/srv/infalsus-gallery"));
     }
 
     #[test]

@@ -39,12 +39,6 @@ served list      # 确认服务正在运行
 served attach    # 查看输出；Ctrl-C 退出 attach，服务继续运行
 ```
 
-不写配置文件，直接运行一条命令：
-
-```bash
-served run --name bot -- python bot.py
-```
-
 不带参数运行 `served` 打开交互式服务菜单。
 
 ## 配置
@@ -71,8 +65,8 @@ served run --name bot -- python bot.py
 | `log_max_bytes` / `log_max_files` | 10 MiB / 3 | 日志轮转 |
 | `env` | `{}` | 额外环境变量，覆盖 manager 的同名变量 |
 
-修改配置后运行 `served restart` 生效；它会先校验新配置，再停止旧进程。配置放在其他位置时，
-使用 `served enable -f path/to/api.json5 --workdir /srv/api`。完整说明见 `man 5 served`。
+修改配置后运行 `served restart` 生效；它会先校验新配置，再停止旧进程。配置放在项目目录外时，
+在配置文件中填写 `cwd`，然后执行 `served enable -f path/to/api.json5`。完整说明见 `man 5 served`。
 
 ## 常用命令
 
@@ -85,9 +79,8 @@ served run --name bot -- python bot.py
 | `served stop [name]` / `start [name]` | 暂停或恢复，不取消注册 |
 | `served history [name]` | 打开最新日志；`--stdout` 直接输出 |
 | `served edit` | 编辑配置 |
-| `served enable` | 注册并启动当前目录的项目 |
+| `served enable [-f path]` | 注册并启动当前目录项目或指定配置文件 |
 | `served disable [name]` | 停止并取消注册；磁盘日志保留 |
-| `served run -- <cmd...>` | 不写配置文件，直接把命令作为服务运行 |
 
 在项目目录中可以省略名称。除非 disable，服务在重启主机后会自动恢复。脚本使用时加
 `--output json`（见 [CLI contract](docs/CLI-INTERFACE.md)）。全部命令和选项见 `man served`。

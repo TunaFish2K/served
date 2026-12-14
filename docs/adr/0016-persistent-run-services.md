@@ -1,6 +1,6 @@
 # ADR 0016：run 默认持久托管
 
-- 状态：已接受
+- 状态：已由 [ADR 0017](0017-symlink-only-registry-and-remove-run.md) 替代（`served run` 已移除）；下文保留历史决策。
 - 日期：2026-09-25
 - 替代：ADR 0011 的临时生命周期与存储边界；调整 ADR 0015 的 run 冷启动恢复行为。
 

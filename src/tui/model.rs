@@ -6,7 +6,7 @@ use tokio::task::JoinHandle;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::protocol::{ServiceInfo, ServiceKind, ServiceState};
+use crate::protocol::{ServiceInfo, ServiceState};
 
 pub(super) fn is_help_key(key: KeyCode) -> bool {
     matches!(key, KeyCode::Char('?' | '？'))
@@ -34,13 +34,6 @@ pub(super) fn state_name(state: &ServiceState) -> &'static str {
         ServiceState::Restarting => "restarting",
         ServiceState::Stopped => "stopped",
         ServiceState::Failed => "failed",
-    }
-}
-
-pub(super) fn kind_name(kind: &ServiceKind) -> &'static str {
-    match kind {
-        ServiceKind::Enabled => "enabled",
-        ServiceKind::Run => "run",
     }
 }
 
@@ -136,7 +129,6 @@ fn match_service(service: &ServiceInfo, query: &str) -> Option<u8> {
     let name = service.name.to_lowercase();
     let path = display_path(&service.directory).to_lowercase();
     let state = state_name(&service.state);
-    let kind = kind_name(&service.kind);
     let mut worst_tier = 0_u8;
     for token in trimmed.split_whitespace() {
         let token = token.to_lowercase();
@@ -150,12 +142,6 @@ fn match_service(service: &ServiceInfo, query: &str) -> Option<u8> {
                     return None;
                 }
             } else if state.starts_with(expected) {
-                0
-            } else {
-                return None;
-            }
-        } else if let Some(expected) = token.strip_prefix("kind:") {
-            if expected.is_empty() || kind.starts_with(expected) {
                 0
             } else {
                 return None;
@@ -788,7 +774,7 @@ impl MainUi {
             let (title, keys) = match self.page {
                 Page::Services => (
                     "Help / services",
-                    "↑↓ / j k  Select service\npgup / pgdn  Move by a page\nctrl+u / ctrl+d  Move by half a page\nhome / g, end / G  First / last service\n/  Search by name, path, state:, or kind:\nf  Cycle state filter (all / running / issues / stopped)\no  Sort by name or state\nenter  Open actions\nesc  Clear filter or quit\nq  Quit from main",
+                    "↑↓ / j k  Select service\npgup / pgdn  Move by a page\nctrl+u / ctrl+d  Move by half a page\nhome / g, end / G  First / last service\n/  Search by name, path, or state:\nf  Cycle state filter (all / running / issues / stopped)\no  Sort by name or state\nenter  Open actions\nesc  Clear filter or quit\nq  Quit from main",
                 ),
                 Page::Actions { .. } => (
                     "Help / actions",
@@ -802,11 +788,10 @@ impl MainUi {
             let mut text = format!("{keys}\nctrl+c  Quit; wait for pending action");
             if matches!(self.page, Page::Actions { .. }) {
                 if let Some(service) = self.selected_service() {
-                    let kind = kind_name(&service.kind);
                     if service.name.width() > 24 || service.directory.width() > 40 {
                         text.push_str(&format!(
-                            "\n\nService: {}\nDirectory: {}\nType: {}",
-                            service.name, service.directory, kind
+                            "\n\nService: {}\nDirectory: {}",
+                            service.name, service.directory
                         ));
                     }
                 }

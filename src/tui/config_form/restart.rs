@@ -3,7 +3,7 @@ use super::view;
 use crate::{
     client,
     paths::ServedPaths,
-    protocol::{Request, Response, ServiceInfo, ServiceKind, ServiceState, Target},
+    protocol::{Request, Response, ServiceInfo, ServiceState, Target},
 };
 use anyhow::{Context, Result, bail};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -26,8 +26,7 @@ fn matching_service(
 ) -> Result<Option<ServiceInfo>> {
     let file = std::fs::canonicalize(file).context("Cannot resolve the saved configuration")?;
     let mut matches = services.into_iter().filter(|service| {
-        service.kind == ServiceKind::Enabled
-            && bound_name.is_none_or(|name| service.name == name)
+        bound_name.is_none_or(|name| service.name == name)
             && service.config_file.as_ref().is_some_and(|source| {
                 std::fs::canonicalize(source).is_ok_and(|source| source == file)
             })
@@ -172,7 +171,6 @@ mod tests {
             config_file: Some(file.display().to_string()),
             name: name.into(),
             directory: "/same/workdir".into(),
-            kind: ServiceKind::Enabled,
             state: ServiceState::Running,
             pid: Some(1),
             tty: true,
@@ -201,10 +199,10 @@ mod tests {
         );
         assert!(matching_service(services, &a, Some("b")).unwrap().is_none());
         assert!(matching_service(vec![service(&a, "a"), service(&a, "b")], &a, None).is_err());
-        let mut temporary = service(&a, "temp");
-        temporary.kind = ServiceKind::Run;
+        let mut without_config = service(&a, "no-config");
+        without_config.config_file = None;
         assert!(
-            matching_service(vec![temporary], &a, None)
+            matching_service(vec![without_config], &a, None)
                 .unwrap()
                 .is_none()
         );

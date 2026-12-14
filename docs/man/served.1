@@ -14,13 +14,13 @@
 .Cm enable
 .Op Fl f Ar file
 .Nm
-.Cm start | stop | disable | restart | attach
+.Cm get | start | stop | disable | restart | attach
 .Op Ar name
 .Nm
 .Cm history
 .Op Ar name
 .Op Fl Fl run Ar id
-.Op Fl e Ar editor | Fl Fl path | Fl Fl stdout | Fl Fl json
+.Op Fl e Ar editor | Fl Fl path | Fl Fl stdout
 .Nm
 .Cm list
 .Nm
@@ -157,8 +157,8 @@ Read the latest run by default, or select an archived run with
 .Fl Fl run Ar id .
 .Fl Fl stdout
 prints sanitized text;
-.Fl Fl json
-prints sanitized text and metadata as JSON.
+.Fl Fl output Cm json
+prints sanitized text and metadata as a versioned JSON document.
 These modes also support memory-only history.
 .Fl Fl path
 prints the raw log path for a persisted run.
@@ -166,17 +166,18 @@ Without an output mode, terminal invocations open the persisted raw log in an ed
 non-terminal invocations print sanitized text.
 .Fl e , Fl Fl editor Ar command
 chooses that editor.
-Editor, path, stdout, and JSON modes are mutually exclusive.
+Editor, path, and stdout modes are mutually exclusive.
 Raw paths and editor mode are unavailable for memory-only runs.
 .Fl Fl list
 enumerates available records and conflicts with --run and content, path, or editor modes.
-.Fl Fl output Cm json
-returns a versioned document; legacy --json keeps its original format.
 .It Cm version
 Print the version and build variant, full or headless.
 This is equivalent to the top-level -V and --version options.
 JSON data includes version, variant, and a features array.
 No HOME or manager is required.
+.It Cm get
+Print one managed service by name, or match the current working directory when omitted.
+JSON data contains a service object matching the public protocol v1 Service schema.
 .It Cm list
 Print managed services, their state, PID, TTY mode, restart policy, and effective directory.
 A listed service may have exited; inspect its state and history.
@@ -205,16 +206,17 @@ The global
 option works before or after a subcommand; text is the default.
 JSON emits one newline-terminated document to stdout on success or failure.
 Diagnostics and tracing go to stderr.
-Success has schema_version=3, ok=true, and data.
-Failure has schema_version=3, ok=false, and error with code and message.
-Codes are invalid_arguments and operation_failed; do not parse message text.
-List data contains services; path queries contain path.
-Schema version 3 removes the run command, enable --workdir, and the service kind field.
-Other management actions return an empty data object.
-History data has service, id, current, persisted, raw_bytes, total_lines, and content.
-History --list data has service and records with id, bytes, current, and persisted.
+Success has version=1, ok=true, and data (null for commands with no payload).
+Failure has version=1, ok=false, and error with code, message, and details (null when absent).
+Packet id and reply_to fields are omitted for one-shot CLI documents.
+Structured protocol error codes from served.sock and control.sock are passed through unchanged;
+CLI-side codes include invalid_arguments, manager_unavailable, service_not_found, history_not_found, and operation_failed.
+Do not parse message text.
+List data contains services; get, enable, start, stop, and restart data contain service;
+path queries contain path; disable, shutdown, and daemon handoff/relinquish return null data.
+History data has service, run_id, current, persisted, raw_bytes, total_lines, and content.
+History --list data has service and records with run_id, bytes, current, and persisted.
 Service states use lowercase strings.
-Legacy history --json conflicts with an explicit --output and remains unwrapped.
 JSON mode rejects attach, foreground daemon, internal runner, missing subcommands,
 and editor launches before any side effects.
 Use edit --path or history content/path queries instead.
@@ -265,7 +267,8 @@ A manager intentionally relinquishing control exits with status 75.
 served edit -f /configs/api.json5
 served enable -f /configs/api.json5
 served list
-served history api --json
+served get api --output json
+served history api --output json
 served restart api
 served disable api
 .Ed

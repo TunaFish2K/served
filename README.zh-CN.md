@@ -74,6 +74,7 @@ served attach    # 查看输出；Ctrl-C 退出 attach，服务继续运行
 | --- | --- |
 | `served` | 打开交互菜单 |
 | `served list` | 查看所有服务及其状态 |
+| `served get [name]` | 查看单个服务及其状态 |
 | `served attach [name]` | 连接服务终端；Ctrl-C 退出 |
 | `served restart [name]` | 重新加载配置并重启（也会启动已停止的服务） |
 | `served stop [name]` / `start [name]` | 暂停或恢复，不取消注册 |

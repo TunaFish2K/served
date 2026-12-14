@@ -20,13 +20,13 @@ Read [the command reference](references/cli.md) for options, lifecycle behavior,
 2. For new configuration, `served edit -f /configs/api.json5 --path` creates the missing template and prints its path. **Even `--path` can create files.** Read an existing source directly when only inspection is needed.
 3. Resolve paths deliberately: CLI `-f` paths are relative to the invocation directory, configuration `cwd` is relative to the configuration file, and the default `cwd` is that file's parent.
 4. Enable a service with `served enable` (directory symlink) or `served enable -f /configs/api.json5` (file symlink). For an existing service, locate its source via the symlink in `~/.config/served/enabled/<name>`, edit that source (including `cwd`), then run `served restart NAME`.
-5. Verify `served list` and `served history NAME --json` or `--stdout`. Successful enable/restart means the request succeeded; inspect whether the process stayed running and produced the expected output.
+5. Verify `served list` (or `served get NAME`) and `served history NAME --output json` or `--stdout`. Successful enable/restart means the request succeeded; inspect whether the process stayed running and produced the expected output.
 
 Configuration environment values override `.env.served` beside the configuration, which overrides the manager's startup environment. Project `.env` is not read. A CLI invocation's environment is not a replacement for the manager snapshot.
 
 ## Diagnose and control
 
-Prefer `history NAME --json` or `--stdout` for noninteractive inspection. Editor/path modes require persisted logs; memory history has no raw file path. Use `--run ID` for a known archived run.
+Prefer `history NAME --output json` or `--stdout` for noninteractive inspection. Editor/path modes require persisted logs; memory history has no raw file path. Use `--run ID` for a known archived run.
 
 An invalid configuration or cwd rejects restart while leaving the old process running. Correct the reported source or directory, then apply the intended change. Do not treat a failed restart as proof that the service stopped.
 

@@ -308,11 +308,11 @@ pub fn parse_control_request(
 }
 
 pub async fn request(socket_path: &Path, op: ControlOp) -> Result<()> {
-    let stream = UnixStream::connect(socket_path).await.with_context(|| {
-        format!(
-            "connect to manager control socket {}",
-            socket_path.display()
-        )
+    let stream = UnixStream::connect(socket_path).await.map_err(|source| {
+        crate::client::ManagerUnavailable {
+            socket: socket_path.to_owned(),
+            source,
+        }
     })?;
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = NdjsonReader::new(read_half);
@@ -357,12 +357,13 @@ async fn send_control(
     match response.get("ok").and_then(Value::as_bool) {
         Some(true) => Ok(()),
         Some(false) => {
-            let message = response
-                .get("error")
-                .and_then(|err| err.get("message"))
-                .and_then(Value::as_str)
-                .unwrap_or("control request failed");
-            bail!("{message}")
+            if let Some(err_value) = response.get("error").cloned() {
+                if let Ok(error) = serde_json::from_value::<crate::protocol::ErrorObject>(err_value)
+                {
+                    return Err(crate::client::RpcError::Protocol(error).into());
+                }
+            }
+            bail!("control request failed")
         }
         None => bail!("invalid control response envelope"),
     }

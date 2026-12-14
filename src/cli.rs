@@ -11,7 +11,7 @@ use crate::{
     logs::DEFAULT_CHUNK_LIMIT,
     manager,
     paths::ServedPaths,
-    protocol::{EnableKind, HistoryRecord},
+    protocol::{EnableKind, ErrorObject, HistoryRecord, Service},
     runner,
 };
 use anyhow::{Context, Result, bail};
@@ -39,7 +39,7 @@ struct Cli {
     /// Print build version and capabilities (same as the version command).
     #[arg(short = 'V', long)]
     version: bool,
-    /// Output format for one-shot commands (JSON schema version 3).
+    /// Output format for one-shot commands (JSON output version 1).
     #[arg(long, global = true, value_enum)]
     output: Option<OutputFormat>,
     #[command(subcommand)]
@@ -115,7 +115,7 @@ enum Command {
     History {
         name: Option<String>,
         /// Enumerate history records instead of reading one record.
-        #[arg(long, conflicts_with_all = ["run", "editor", "path", "stdout", "json"])]
+        #[arg(long, conflicts_with_all = ["run", "editor", "path", "stdout"])]
         list: bool,
         #[arg(long)]
         run: Option<String>,
@@ -123,18 +123,17 @@ enum Command {
             short = 'e',
             long,
             value_name = "COMMAND",
-            conflicts_with_all = ["path", "stdout", "json"]
+            conflicts_with_all = ["path", "stdout"]
         )]
         editor: Option<String>,
-        #[arg(long, conflicts_with_all = ["editor", "stdout", "json"])]
+        #[arg(long, conflicts_with_all = ["editor", "stdout"])]
         path: bool,
         /// Write sanitized history content to stdout.
-        #[arg(long, conflicts_with_all = ["editor", "path", "json"])]
+        #[arg(long, conflicts_with_all = ["editor", "path"])]
         stdout: bool,
-        /// Write sanitized history content and metadata as JSON.
-        #[arg(long, conflicts_with_all = ["editor", "path", "stdout"])]
-        json: bool,
     },
+    /// Print one managed service by name, or for the current directory.
+    Get { name: Option<String> },
     /// Print services known to the manager.
     List,
 }
@@ -166,7 +165,12 @@ pub async fn run() -> Result<()> {
                 || json
                     .windows(2)
                     .any(|pair| pair[0] == "--output" && pair[1] == "json");
-            return report_failure(json, "invalid_arguments", error.to_string(), 2).await;
+            return report_failure(
+                json,
+                cli_error("invalid_arguments", error.to_string(), None),
+                2,
+            )
+            .await;
         }
     };
     let json = cli.output == Some(OutputFormat::Json);
@@ -174,8 +178,11 @@ pub async fn run() -> Result<()> {
         if !matches!(cli.command, None | Some(Command::Version)) {
             return report_failure(
                 json,
-                "invalid_arguments",
-                "--version cannot be combined with another command".to_owned(),
+                cli_error(
+                    "invalid_arguments",
+                    "--version cannot be combined with another command".to_owned(),
+                    None,
+                ),
                 2,
             )
             .await;
@@ -183,7 +190,12 @@ pub async fn run() -> Result<()> {
         cli.command = Some(Command::Version);
     }
     if let Err(message) = validate(&cli) {
-        return report_failure(json, "invalid_arguments", message.to_owned(), 2).await;
+        return report_failure(
+            json,
+            cli_error("invalid_arguments", message.to_owned(), None),
+            2,
+        )
+        .await;
     }
     match execute(cli.command, json).await {
         Ok(data) => {
@@ -193,17 +205,12 @@ pub async fn run() -> Result<()> {
             Ok(())
         }
         Err(error) if error.is::<attach::Interrupted>() => Err(error),
-        Err(error) => report_failure(json, "operation_failed", format!("{error:#}"), 1).await,
+        Err(error) => report_failure(json, error_to_object(&error), 1).await,
     }
 }
 
 fn validate(cli: &Cli) -> std::result::Result<(), &'static str> {
     let json = cli.output == Some(OutputFormat::Json);
-    if let Some(Command::History { json: true, .. }) = &cli.command {
-        if cli.output.is_some() {
-            return Err("history --json conflicts with --output; use one output interface");
-        }
-    }
     if json {
         match &cli.command {
             None | Some(Command::Attach { .. } | Command::Runner { .. } | Command::Exec { .. }) => {
@@ -240,16 +247,33 @@ fn validate(cli: &Cli) -> std::result::Result<(), &'static str> {
     Ok(())
 }
 
-async fn report_failure(
-    json: bool,
-    code: &'static str,
-    message: String,
-    status: i32,
-) -> Result<()> {
+fn cli_error(code: &'static str, message: String, details: Option<Value>) -> ErrorObject {
+    ErrorObject {
+        code: code.to_owned(),
+        message,
+        details,
+    }
+}
+
+fn error_to_object(error: &anyhow::Error) -> ErrorObject {
+    if let Some(client::RpcError::Protocol(err)) = error.downcast_ref::<client::RpcError>() {
+        return err.clone();
+    }
+    if let Some(unavailable) = error.downcast_ref::<client::ManagerUnavailable>() {
+        return cli_error(
+            "manager_unavailable",
+            unavailable.to_string(),
+            Some(json!({ "socket": unavailable.socket.display().to_string() })),
+        );
+    }
+    cli_error("operation_failed", format!("{error:#}"), None)
+}
+
+async fn report_failure(json: bool, error: ErrorObject, status: i32) -> Result<()> {
     if json {
-        print_json(&output::Document::failure(code, message)).await?;
+        print_json(&output::Document::failure(error)).await?;
     } else {
-        eprintln!("error: {message}");
+        eprintln!("error: {}", error.message);
     }
     Err(ReportedExit(status).into())
 }
@@ -335,7 +359,8 @@ async fn execute(command: Option<Command>, json_output: bool) -> Result<Value> {
                 Some(file) => (EnableKind::File, current.join(file)),
                 None => (EnableKind::Directory, current),
             };
-            client::enable(&paths, kind, &path).await?;
+            let service = client::enable(&paths, kind, &path).await?;
+            return Ok(json!({ "service": service }));
         }
         Some(Command::Disable { name }) => {
             let current = std::env::current_dir().context("read current directory")?;
@@ -345,23 +370,31 @@ async fn execute(command: Option<Command>, json_output: bool) -> Result<Value> {
         Some(Command::Restart { name }) => {
             let current = std::env::current_dir().context("read current directory")?;
             let service = client::resolve_name(&paths, name, &current).await?;
-            client::restart(&paths, &service).await?;
+            let service = client::restart(&paths, &service).await?;
+            return Ok(json!({ "service": service }));
         }
         Some(Command::Start { name }) => {
             let current = std::env::current_dir().context("read current directory")?;
             let service = client::resolve_name(&paths, name, &current).await?;
-            client::start(&paths, &service).await?;
+            let service = client::start(&paths, &service).await?;
+            return Ok(json!({ "service": service }));
         }
         Some(Command::Stop { name }) => {
             let current = std::env::current_dir().context("read current directory")?;
             let service = client::resolve_name(&paths, name, &current).await?;
-            client::stop(&paths, &service).await?;
+            let service = client::stop(&paths, &service).await?;
+            return Ok(json!({ "service": service }));
         }
         Some(Command::Attach {
             name,
             stream,
             no_stdin,
         }) => attach::attach(paths, name, stream, no_stdin).await?,
+        Some(Command::Get { name }) => {
+            let current = std::env::current_dir().context("read current directory")?;
+            let service = client::resolve_name(&paths, name, &current).await?;
+            return print_get(&paths, &service, json_output).await;
+        }
         Some(Command::List) => return print_list(&paths, json_output).await,
         Some(Command::History {
             name,
@@ -369,7 +402,6 @@ async fn execute(command: Option<Command>, json_output: bool) -> Result<Value> {
             editor,
             path,
             stdout,
-            json,
             list,
         }) => {
             let current = std::env::current_dir().context("read current directory")?;
@@ -382,7 +414,6 @@ async fn execute(command: Option<Command>, json_output: bool) -> Result<Value> {
                     editor,
                     path_only: path,
                     stdout,
-                    json,
                     list,
                 },
                 json_output,
@@ -391,7 +422,7 @@ async fn execute(command: Option<Command>, json_output: bool) -> Result<Value> {
         }
         None | Some(Command::Edit { .. } | Command::Version) => unreachable!("handled above"),
     }
-    Ok(json!({}))
+    Ok(Value::Null)
 }
 
 fn run_exec(no_new_privileges: bool, argv: Vec<String>) -> Result<Value> {
@@ -409,28 +440,39 @@ fn run_exec(no_new_privileges: bool, argv: Vec<String>) -> Result<Value> {
     Err(anyhow::Error::new(error).context(format!("execute {program}")))
 }
 
+fn format_service_line(service: &Service) -> String {
+    format!(
+        "{:<18} {:<11} pid={:<7} tty={} restart={} {}\n",
+        service.name,
+        service.state.as_str(),
+        service
+            .pid
+            .map(|pid| pid.to_string())
+            .unwrap_or_else(|| "-".to_owned()),
+        service.tty,
+        service.restart.as_str(),
+        service.directory
+    )
+}
+
+async fn print_get(paths: &ServedPaths, name: &str, json_output: bool) -> Result<Value> {
+    let service = client::get(paths, name).await?;
+    if !json_output {
+        print_text(&format_service_line(&service)).await?;
+    }
+    Ok(json!({ "service": service }))
+}
+
 async fn print_list(paths: &ServedPaths, json_output: bool) -> Result<Value> {
     let services = client::list(paths).await?;
-    let data = json!({"services": services.iter().map(output::Service::from).collect::<Vec<_>>()});
-    let mut text = String::new();
-    for service in services {
-        text.push_str(&format!(
-            "{:<18} {:<11} pid={:<7} tty={} restart={} {}\n",
-            service.name,
-            service.state.as_str(),
-            service
-                .pid
-                .map(|pid| pid.to_string())
-                .unwrap_or_else(|| "-".to_owned()),
-            service.tty,
-            service.restart.as_str(),
-            service.directory
-        ));
-    }
     if !json_output {
+        let mut text = String::new();
+        for service in &services {
+            text.push_str(&format_service_line(service));
+        }
         print_text(&text).await?;
     }
-    Ok(data)
+    Ok(json!({ "services": services }))
 }
 
 struct HistoryOptions {
@@ -438,7 +480,6 @@ struct HistoryOptions {
     editor: Option<String>,
     path_only: bool,
     stdout: bool,
-    json: bool,
     list: bool,
 }
 
@@ -453,7 +494,6 @@ async fn print_history(
         editor,
         path_only,
         stdout,
-        json,
         list,
     } = options;
     let (service, records) = client::history_list(paths, service).await?;
@@ -473,46 +513,45 @@ async fn print_history(
                 .collect::<String>();
             print_text(&text).await?;
         }
-        return Ok(
-            json!({"service": service, "records": records.iter().map(output::Record::from).collect::<Vec<_>>()}),
-        );
+        return Ok(json!({ "service": service, "records": records }));
     }
     let id = run.unwrap_or_else(|| "latest".to_owned());
     let record = records
         .into_iter()
         .find(|record| record.run_id == id)
-        .ok_or_else(|| anyhow::anyhow!("history record {id:?} was not found"))?;
+        .ok_or_else(|| {
+            client::RpcError::Protocol(cli_error(
+                "history_not_found",
+                format!("history record {id:?} was not found"),
+                Some(json!({ "name": service, "run_id": id })),
+            ))
+        })?;
     if stdout
         || (!json_output
-            && !json
             && !path_only
             && editor.is_none()
             && (!std::io::stdin().is_terminal() || !std::io::stdout().is_terminal()))
     {
         let mut output = tokio::io::stdout();
         write_history_text(paths, &service, &record, &mut output).await?;
-        return Ok(json!({}));
+        return Ok(Value::Null);
     }
-    if json || (json_output && !path_only) {
+    if json_output && !path_only {
         let content = read_history_content(paths, &service, &record).await?;
         let document = HistoryJson {
             service: &service,
-            id: &record.run_id,
+            run_id: &record.run_id,
             current: record.current,
             persisted: record.persisted,
             raw_bytes: record.bytes,
             total_lines: content.lines().count() as u64,
             content: &content,
         };
-        if json_output {
-            return Ok(serde_json::to_value(document)?);
-        }
-        print_json(&document).await?;
-        return Ok(json!({}));
+        return Ok(serde_json::to_value(document)?);
     }
     if !record.persisted {
         bail!(
-            "history record {id:?} is memory-only and has no path; use --stdout or --json to read it"
+            "history record {id:?} is memory-only and has no path; use --stdout or --output json to read it"
         );
     }
 
@@ -531,13 +570,13 @@ async fn print_history(
 
     let editor = editor::resolve(editor)?;
     open_editor_or_exit(&editor, &path).await?;
-    Ok(json!({}))
+    Ok(Value::Null)
 }
 
 #[derive(Serialize)]
 struct HistoryJson<'a> {
     service: &'a str,
-    id: &'a str,
+    run_id: &'a str,
     current: bool,
     persisted: bool,
     raw_bytes: u64,
@@ -693,8 +732,8 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn start_stop_accept_names_or_current_directory_but_not_config_files() {
-        for verb in ["start", "stop"] {
+    fn start_stop_get_accept_names_or_current_directory_but_not_config_files() {
+        for verb in ["start", "stop", "get"] {
             assert!(Cli::try_parse_from(["served", verb]).is_ok());
             assert!(Cli::try_parse_from(["served", verb, "api"]).is_ok());
             assert!(Cli::try_parse_from(["served", verb, "-f", "api.json5"]).is_err());
@@ -862,7 +901,6 @@ mod tests {
                 editor: Some(editor),
                 path: false,
                 stdout: false,
-                json: false,
                 list: false,
             }) if name == "api" && run == "20260724-233045.log" && editor == "nvim -f"
         ));
@@ -883,25 +921,10 @@ mod tests {
             .expect("parse history stdout");
         assert!(matches!(
             stdout.command,
-            Some(Command::History {
-                stdout: true,
-                json: false,
-                ..
-            })
+            Some(Command::History { stdout: true, .. })
         ));
 
-        let json = Cli::try_parse_from(["served", "history", "api", "--json"])
-            .expect("parse history JSON");
-        assert!(matches!(
-            json.command,
-            Some(Command::History {
-                stdout: false,
-                json: true,
-                ..
-            })
-        ));
-        assert!(Cli::try_parse_from(["served", "history", "--stdout", "--json"]).is_err());
+        assert!(Cli::try_parse_from(["served", "history", "api", "--json"]).is_err());
         assert!(Cli::try_parse_from(["served", "history", "--stdout", "--path"]).is_err());
-        assert!(Cli::try_parse_from(["served", "history", "--json", "--editor", "nvim"]).is_err());
     }
 }

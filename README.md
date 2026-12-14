@@ -76,6 +76,7 @@ process. To keep configs outside a project directory, set `cwd` inside the confi
 | --- | --- |
 | `served` | Open the interactive menu |
 | `served list` | Show all services and their state |
+| `served get [name]` | Show one service and its state |
 | `served attach [name]` | Connect to a service's terminal; Ctrl-C detaches |
 | `served restart [name]` | Reload config and restart (also starts a stopped service) |
 | `served stop [name]` / `start [name]` | Pause or resume without unregistering |

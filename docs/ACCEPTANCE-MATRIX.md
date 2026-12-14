@@ -37,7 +37,7 @@
 | 27 | `cargo test`、`make systemd-check` | manager handoff/shutdown 集成测试和 `ExecReload` 检查 |
 | 28 | `cargo test` | manager relinquish 集成测试 |
 | 29 | `cargo test` | crash-loop attach 集成测试和结构化协议 round-trip |
-| 30 | `cargo test` | crash-loop attach 与 memory history `--stdout`/`--json` 集成路径 |
+| 30 | `cargo test` | crash-loop attach 与 memory history `--stdout`/`--output json` 集成路径 |
 | 31 | `cargo test` | 非交互 direct attach 集成路径和 TUI prompt model tests |
 | 32 | `release CI` | macOS/Linux 双架构原生 runner 和同系统另一架构构建矩阵 |
 | 33 | `release CI` | glibc 上限、musl 静态链接校验、macOS deployment target 和 ad-hoc 签名检查 |
@@ -56,7 +56,7 @@
 | 46 | `cargo test` | `config::explicit_source_resolves_cwd_and_environment_independently`、`manager_smoke::custom_sources_and_shared_workdirs_survive_recovery` |
 | 47 | `cargo test` | `manager_smoke::custom_sources_and_shared_workdirs_survive_recovery`、`legacy_config_filename_and_cwd_updates_use_directory_symlink` |
 | 48 | `cargo test` | `manager_smoke::custom_sources_and_shared_workdirs_survive_recovery` |
-| 49 | `cargo test` | `protocol::tests::wire_shapes_serialize_explicit_nulls_and_snake_case`、`protocol::tests::handshake_and_envelope_rules_match_spec`、`runner_protocol::tests::runner_v2_spec_and_errors_round_trip`、`tests/cli_output.rs`（schema v3） |
+| 49 | `cargo test` | `protocol::tests::wire_shapes_serialize_explicit_nulls_and_snake_case`、`protocol::tests::handshake_and_envelope_rules_match_spec`、`runner_protocol::tests::runner_v2_spec_and_errors_round_trip`、`tests/cli_output.rs`（CLI JSON v1 协议对齐） |
 | 50 | `cargo test` | `manager_smoke::start_stop_preserve_registration_history_and_reload_only_when_stopped` |
 | 51 | `cargo test` | `manager_smoke::stopped_services_survive_adoption_and_all_services_return_after_shutdown`、`stopped_runner_replacement_does_not_launch_a_process`、`handoff_reaps_stopped_runners_and_preserves_manual_stop` |
 | 52 | `cargo test` | `manager_smoke::stop_cancels_backoff_and_start_stop_handle_quick_exits`、runner 停止失败与有界事件队列测试 |
@@ -111,4 +111,4 @@ start/stop、默认取消、attach 返回、历史阅读、禁用确认与退出
 
 - `manager::tests::enabled_source_accepts_directory_and_file_symlinks_only` 验证 `enabled/` 仅接受指向目录或配置文件的软链接，拒绝非软链接 JSON。
 - `manager_smoke::legacy_non_symlink_and_run_artifacts_are_warned_and_ignored_without_affecting_valid_services` 验证遗留 `enabled/` 非软链接文件、`~/.config/served/run/` 和 `transient.json` 被记录警告、保留原文件并被忽略，同时合规软链接服务正常恢复与运行。
-- `tests/cli_output.rs` 与 `tests/manager_smoke.rs` 验证 CLI JSON schema v3（移除 `kind` 字段）及 `run`/`enable --workdir` 参数拒绝。
+- `tests/cli_output.rs` 与 `tests/manager_smoke.rs` 验证 CLI JSON v1 协议对齐（`version: 1`、无 `id`/`reply_to`、`served get`、结构化错误码透传、`run_id`）及 `run`/`enable --workdir`/`history --json` 参数拒绝。

@@ -11,8 +11,19 @@ fn cli(args: &[&str]) -> Output {
 fn document(output: &Output, status: i32) -> Value {
     assert_eq!(output.status.code(), Some(status), "{output:?}");
     let value: Value = serde_json::from_slice(&output.stdout).expect("one JSON document");
-    assert_eq!(value["schema_version"], 3);
+    assert_eq!(value["version"], 1);
+    assert!(value.get("schema_version").is_none());
+    assert!(value.get("id").is_none());
+    assert!(value.get("reply_to").is_none());
     assert_eq!(value["ok"], status == 0);
+    if status == 0 {
+        assert!(value.get("data").is_some());
+        assert!(value.get("error").is_none());
+    } else {
+        assert!(value.get("data").is_none());
+        assert!(value["error"].is_object());
+        assert!(value["error"].get("details").is_some());
+    }
     assert_eq!(output.stdout.last(), Some(&b'\n'));
     assert!(output.stderr.is_empty(), "{output:?}");
     value
@@ -88,19 +99,33 @@ fn json_parameter_errors_are_structured_and_reject_interactive_commands_early() 
         vec!["history", "--editor", "false", "--output", "json"],
         vec!["history", "--stdout", "--output", "json"],
         vec!["history", "--json", "--output", "json"],
+        vec!["history", "api", "--json", "--output", "json"],
         vec!["history", "--list", "--run", "latest", "--output", "json"],
         vec!["--output", "json", "run", "--", "true"],
         vec!["enable", "--workdir", "/tmp", "--output", "json"],
+        vec!["get", "-f", "api.json5", "--output", "json"],
     ] {
-        assert_eq!(
-            document(&cli(&args), 2)["error"]["code"],
-            "invalid_arguments",
-            "{args:?}"
-        );
+        let doc = document(&cli(&args), 2);
+        assert_eq!(doc["error"]["code"], "invalid_arguments", "{args:?}");
+        assert_eq!(doc["error"]["details"], Value::Null, "{args:?}");
     }
-    assert_eq!(
-        document(&cli(&["list", "--output", "json"]), 1)["error"]["code"],
-        "operation_failed"
+    let missing_home = document(&cli(&["list", "--output", "json"]), 1);
+    assert_eq!(missing_home["error"]["code"], "operation_failed");
+    assert_eq!(missing_home["error"]["details"], Value::Null);
+
+    let temp_home = tempfile::tempdir().unwrap();
+    let unavailable_output = Command::new(env!("CARGO_BIN_EXE_served"))
+        .args(["list", "--output", "json"])
+        .env("HOME", temp_home.path())
+        .output()
+        .unwrap();
+    let unavailable = document(&unavailable_output, 1);
+    assert_eq!(unavailable["error"]["code"], "manager_unavailable");
+    assert!(
+        unavailable["error"]["details"]["socket"]
+            .as_str()
+            .unwrap()
+            .ends_with("served.sock")
     );
 }
 #[test]

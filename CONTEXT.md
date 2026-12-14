@@ -46,6 +46,11 @@
 
 ## 已确认的决策
 
+- ADR 0019 将 CLI `--output json` 收敛为 `PROTOCOL.md` v1 的单次调用投影：
+  - 封套统一使用 `version: 1`（无 `id`/`reply_to`）、直接复用 `protocol::Service`、`protocol::HistoryRecord`（`run_id`）与 `protocol::ErrorObject`（透传结构化错误码与 `details`，无载荷与空细节显式输出 `null`）；
+  - `enable`/`start`/`stop`/`restart` 返回 `{"service": ...}`，`disable`/`shutdown`/`daemon --handoff|--relinquish` 返回 `data: null`；
+  - 新增 `served get [name]` 单服务查询，移除遗留的无封套 `served history --json`。
+
 - ADR 0018 定义对外 NDJSON v1 公共协议（详见 [docs/PROTOCOL.md](docs/PROTOCOL.md)）、私有控制 socket 与内部 runner 协议 v2：
   - `served.sock` 全面切换为 NDJSON v1（单行紧凑 JSON + `\n`，客户端上限 1 MiB，服务端上限 8 MiB），统一封套（`version: 1`、`id`、`Request`/`Response`/`Event`）与 16 个结构化错误码；
   - 新增 `get` 与 `watch`（初始快照 + 按服务名脏状态合并推送 `service_updated` / `service_removed` / `manager_closing`），TUI 改为实时 `watch` 订阅，不再 250ms 轮询 `list`；
@@ -62,7 +67,7 @@
     配置文件本身（`enable -f`）；
   - 启动时如检测到遗留的 `enabled/` 非软链接条目、`~/.config/served/run/` 或 `transient.json`，
     输出清晰警告并忽略（保留原文件不删除），不影响合规软链接服务运行；安装/升级脚本同步输出醒目提示。
-  - CLI JSON schema 为 v3（移除 `kind` 字段）。
+  - 原 ADR 0017 曾将 CLI JSON 升至 schema v3（移除 `kind` 字段），现由 ADR 0019 收敛至 `version: 1` 协议投影。
 
 - ADR 0015 定义 start/stop：stop 保留注册、runner 和历史，取消自动重启；start 只启动
   已受管的停止服务，运行、启动或退避中为无操作，不读取配置。真正 start 前重新加载并校验
@@ -106,14 +111,14 @@
 - Attach 先显示当前运行的 48 行清理快照，再显示实时输出。快照只用于显示，不会发送给
   服务 PTY。完整输出历史仍由独立的 TUI 历史页和 `served history` 命令提供；历史记录
   不会作为终端状态回放。TUI 保留列表、内容浏览器和位置行。CLI 选择 `latest` 或
-  `--run <id>`；编辑器和 `--path` 访问持久化 raw 日志，`--stdout` 和 `--json` 通过分页
+  `--run <id>`；编辑器和 `--path` 访问持久化 raw 日志，`--stdout` 和 `--output json` 通过分页
   IPC 输出持久化或内存记录的清理后内容。内存输出不会创建临时文件。
 - 管道 attach 转发 stdout/stderr raw 字节，忽略输入，并允许多个观察者。PTY attach
   仍然双向通信，并且只有一个写入者。
 - Attach 中的 `Ctrl-C` 只执行 detach，不会把该字节转发给任何服务。
 - 只有 attach 失败时才显示面向用户的崩溃循环警告。CLI 和 TUI 使用协议中的结构化诊断，
   有可用的当前持久化 `latest.log` 时通过统一编辑器解析器提供打开选项。内存历史不会
-  导出到临时文件，可在 attach 失败后用 `served history --stdout` 或 `--json` 读取。离开
+  导出到临时文件，可在 attach 失败后用 `served history --stdout` 或 `--output json` 读取。离开
   编辑器后不重试 attach。
 - 主 TUI 不再显示最近输出面板。无论 TTY 模式如何，都显示 `a attach`。
 - `.served.json5` 和兼容的 `.served.json` 都按 JSON5 解析。新文件优先；只有旧文件时原地
@@ -173,7 +178,7 @@ NDJSON v1 时不做跨大版本热升级，由安装器自动执行一次受控�
 
 - 默认 Cargo feature `tui` 提供管理菜单；`--no-default-features` 裁掉菜单及专用依赖，保留全部 CLI、PTY 和终端／管道 attach。
 - attach 与管理界面独立，stdin EOF 后继续接收输出，取消仅解除连接。
-- `--output json` 使用版本化成功／错误封套；旧 `history --json` 保持兼容。字段、退出码和非交互行为见 [CLI 接口](docs/CLI-INTERFACE.md)。
+- `--output json` 与 `PROTOCOL.md` v1 共用 `version: 1`、数据模型与结构化错误体（去掉连接级 `id`/`reply_to`），移除旧 `history --json`。字段、退出码和非交互行为见 [CLI 接口](docs/CLI-INTERFACE.md)。
 - 四个平台同时提供 full/headless 二进制和安装包；在线安装 `--variant` 可显式切换，省略时保留已安装类型。包内程序名称和服务单元不随类型变化。
 
 跨协议大版本（从 `<= v0.18.0` 二进制 framed 协议）升级不做热替换，安装器自动执行一次性受控重启；同代版本通过 `control.sock` 执行零停机 handoff/relinquish。

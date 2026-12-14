@@ -266,10 +266,10 @@ attach-unavailable 响应。交互式 CLI attach 会警告，并在当前记录�
   视觉换行不会改变总数。Attach 只增加当前运行的清理快照，不回放归档历史或终端状态。
 - `served history [name]` 默认选择 `latest`，`--run <id>` 选择归档。没有输出模式时，
   命令按 `-e/--editor COMMAND`、`$EDITOR` 和系统编辑器的顺序打开持久化 raw 日志；
-  `--path` 只打印持久化路径。`--stdout` 输出清理后的内容；`--json` 输出 `service`、
-  `id`、`current`、`persisted`、`raw_bytes`、`total_lines` 和 `content`。这两种模式都支持
+  `--path` 只打印持久化路径。`--stdout` 输出清理后的内容；`--output json` 输出 `service`、
+  `run_id`、`current`、`persisted`、`raw_bytes`、`total_lines` 和 `content`。这两种模式都支持
   持久化和内存记录，并通过分页 IPC 读取，不创建临时文件。`--path`、`--editor`、
-  `--stdout` 和 `--json` 互斥。
+  `--stdout` 互斥。
 - 历史内容通过分页的管理器 IPC 读取，显示前会清理 ANSI 和不安全控制序列。
 
 ## TUI
@@ -429,8 +429,8 @@ attach-unavailable 响应。交互式 CLI attach 会警告，并在当前记录�
 22. 非持久化历史不创建日志文件；运行器仍在时，服务重启和普通管理器重启都保留历史。
 23. 历史内容按分页读取，报告准确的清理后逻辑行数；显示会移除 ANSI/控制序列，但不修改
     持久化 raw 文件。
-24. `served history` 可以用编辑器或 `--path` 访问持久化 raw 日志；`--stdout` 和 `--json`
-    通过分页 IPC 输出持久化或内存记录的清理后内容，且所有输出模式互斥。
+24. `served history` 可以用编辑器或 `--path` 访问持久化 raw 日志；`--stdout` 和 `--output json`
+    通过分页 IPC 输出持久化或内存记录的清理后内容，且输出模式互斥。
 25. 渲染后的 `served@.service` 通过 `systemd-analyze verify`，使用 `User=%i` 和用户 home，
     拒绝 root，不设置 `Group=`，并定义 `ExecStop`、`ExecReload`、`KillMode=process` 和状态
     75 的 relinquish 语义。
@@ -443,7 +443,7 @@ attach-unavailable 响应。交互式 CLI attach 会警告，并在当前记录�
 29. 60 秒内发生三次启动失败或非成功退出时，失败的 attach 返回结构化崩溃循环诊断；窗口
     外的失败不计入。
 30. `persist_logs: true` 的崩溃循环服务会在 CLI 和 TUI attach 提示中提供当前 `latest.log`；
-    `persist_logs: false` 不创建临时文件，并可通过 `served history --stdout` 或 `--json`
+    `persist_logs: false` 不创建临时文件，并可通过 `served history --stdout` 或 `--output json`
     读取运行器内存历史。
 31. 关闭崩溃日志编辑器后，attach 仍然失败，且不会自动重试服务连接；非交互式 CLI attach
     永远不会等待输入。
@@ -477,7 +477,7 @@ attach-unavailable 响应。交互式 CLI attach 会警告，并在当前记录�
 47. 目录软链接和文件软链接均能恢复；配置中的 `cwd` 在 restart、崩溃接管、handoff 和正常启动后
     生效。配置未变化时接管保持 PID。无效重启不得停止旧进程。
 48. 多个已启用服务可共用工作目录。按目录操作遇到多个候选时拒绝执行并列出名称；按名称操作只影响指定服务。
-49. 公共 manager 协议为 NDJSON v1（`served.sock`，支持 `watch` 实时合并推送与单连接 Base64 `attach`），私有控制协议分离至 `control.sock`，CLI JSON schema 为 v3，内部 runner 协议为 v2。
+49. 公共 manager 协议为 NDJSON v1（`served.sock`，支持 `watch` 实时合并推送与单连接 Base64 `attach`），私有控制协议分离至 `control.sock`，CLI `--output json` 对齐公共协议 v1（`version: 1`，无 `id`/`reply_to`，支持 `served get` 并透传结构化错误码与 `details`），内部 runner 协议为 v2。
 
 50. PTY 和 pipe 服务支持 start/stop；重复操作成功，运行中 start 不读取配置，停止后 start
     校验新配置，失败保持停止。保留注册、runner、历史，stop 断开 attach，restart 可解除停止。

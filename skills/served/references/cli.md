@@ -17,13 +17,13 @@ SERVED(1) - General Commands Manual
 **enable**
 \[**-f**&nbsp;*file*]\
 **served**
-**start**&nbsp;|&nbsp;**stop**&nbsp;|&nbsp;**disable**&nbsp;|&nbsp;**restart**&nbsp;|&nbsp;**attach**
+**get**&nbsp;|&nbsp;**start**&nbsp;|&nbsp;**stop**&nbsp;|&nbsp;**disable**&nbsp;|&nbsp;**restart**&nbsp;|&nbsp;**attach**
 \[*name*]\
 **served**
 **history**
 \[*name*]
 \[**-&#45;run**&nbsp;*id*]
-\[**-e**&nbsp;*editor*&nbsp;|&nbsp;**-&#45;path**&nbsp;|&nbsp;**-&#45;stdout**&nbsp;|&nbsp;**-&#45;json**]\
+\[**-e**&nbsp;*editor*&nbsp;|&nbsp;**-&#45;path**&nbsp;|&nbsp;**-&#45;stdout**]\
 **served**
 **list**\
 **served**
@@ -171,18 +171,17 @@ Named commands work from any directory.
 **history**
 
 > Read the latest run by default, or select an archived run with **-&#45;run** *id*. **-&#45;stdout**
-> prints sanitized text; **-&#45;json**
-> prints sanitized text and metadata as JSON.
+> prints sanitized text; **-&#45;output** **json**
+> prints sanitized text and metadata as a versioned JSON document.
 > These modes also support memory-only history. **-&#45;path**
 > prints the raw log path for a persisted run.
 > Without an output mode, terminal invocations open the persisted raw log in an editor;
 > non-terminal invocations print sanitized text.
 > **-e**, **-&#45;editor** *command*
 > chooses that editor.
-> Editor, path, stdout, and JSON modes are mutually exclusive.
+> Editor, path, and stdout modes are mutually exclusive.
 > Raw paths and editor mode are unavailable for memory-only runs. **-&#45;list**
-> enumerates available records and conflicts with --run and content, path, or editor modes. **-&#45;output** **json**
-> returns a versioned document; legacy --json keeps its original format.
+> enumerates available records and conflicts with --run and content, path, or editor modes.
 
 **version**
 
@@ -190,6 +189,11 @@ Named commands work from any directory.
 > This is equivalent to the top-level -V and --version options.
 > JSON data includes version, variant, and a features array.
 > No HOME or manager is required.
+
+**get**
+
+> Print one managed service by name, or match the current working directory when omitted.
+> JSON data contains a service object matching the public protocol v1 Service schema.
 
 **list**
 
@@ -224,16 +228,17 @@ The global **-&#45;output** *text|json*
 option works before or after a subcommand; text is the default.
 JSON emits one newline-terminated document to stdout on success or failure.
 Diagnostics and tracing go to stderr.
-Success has schema\_version=3, ok=true, and data.
-Failure has schema\_version=3, ok=false, and error with code and message.
-Codes are invalid\_arguments and operation\_failed; do not parse message text.
-List data contains services; path queries contain path.
-Schema version 3 removes the run command, enable --workdir, and the service kind field.
-Other management actions return an empty data object.
-History data has service, id, current, persisted, raw\_bytes, total\_lines, and content.
-History --list data has service and records with id, bytes, current, and persisted.
+Success has version=1, ok=true, and data (null for commands with no payload).
+Failure has version=1, ok=false, and error with code, message, and details (null when absent).
+Packet id and reply\_to fields are omitted for one-shot CLI documents.
+Structured protocol error codes from served.sock and control.sock are passed through unchanged;
+CLI-side codes include invalid\_arguments, manager\_unavailable, service\_not\_found, history\_not\_found, and operation\_failed.
+Do not parse message text.
+List data contains services; get, enable, start, stop, and restart data contain service;
+path queries contain path; disable, shutdown, and daemon handoff/relinquish return null data.
+History data has service, run\_id, current, persisted, raw\_bytes, total\_lines, and content.
+History --list data has service and records with run\_id, bytes, current, and persisted.
 Service states use lowercase strings.
-Legacy history --json conflicts with an explicit --output and remains unwrapped.
 JSON mode rejects attach, foreground daemon, internal runner, missing subcommands,
 and editor launches before any side effects.
 Use edit --path or history content/path queries instead.
@@ -294,7 +299,8 @@ A manager intentionally relinquishing control exits with status 75.
 	served edit -f /configs/api.json5
 	served enable -f /configs/api.json5
 	served list
-	served history api --json
+	served get api --output json
+	served history api --output json
 	served restart api
 	served disable api
 

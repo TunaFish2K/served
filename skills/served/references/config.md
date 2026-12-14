@@ -164,7 +164,7 @@ valid symlinked services.
 *~/.local/state/served/logs/*
 
 > Persistent logs by service name, including latest.log and rotated archives.
-> Raw logs may contain terminal escape sequences; history --stdout and --json sanitize display content.
+> Raw logs may contain terminal escape sequences; history --stdout and --output json sanitize display content.
 
 *~/.local/state/served/runtime/*
 

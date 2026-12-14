@@ -37,6 +37,14 @@ pub struct AttachUnavailable {
 }
 
 #[derive(Debug, Error)]
+#[error("connect to manager socket {}: {source}", socket.display())]
+pub struct ManagerUnavailable {
+    pub socket: PathBuf,
+    #[source]
+    pub source: std::io::Error,
+}
+
+#[derive(Debug, Error)]
 pub enum RpcError {
     #[error("{0}")]
     Transport(#[from] anyhow::Error),
@@ -55,9 +63,13 @@ impl ClientConnection {
     }
 
     pub async fn connect_socket(socket_path: &Path) -> Result<Self> {
-        let stream = UnixStream::connect(socket_path)
-            .await
-            .with_context(|| format!("connect to manager socket {}", socket_path.display()))?;
+        let stream =
+            UnixStream::connect(socket_path)
+                .await
+                .map_err(|source| ManagerUnavailable {
+                    socket: socket_path.to_owned(),
+                    source,
+                })?;
         let (read_half, write_half) = stream.into_split();
         let mut conn = Self {
             reader: NdjsonReader::new(read_half),
@@ -69,7 +81,10 @@ impl ClientConnection {
         };
         conn.rpc("hello", json!({ "client": client }))
             .await
-            .map_err(|error| anyhow::anyhow!("manager handshake failed: {error}"))?;
+            .map_err(|error| match error {
+                RpcError::Protocol(err) => RpcError::Protocol(err).into(),
+                RpcError::Transport(err) => anyhow::anyhow!("manager handshake failed: {err}"),
+            })?;
         Ok(conn)
     }
 
@@ -472,10 +487,15 @@ pub(crate) fn unique_service_name_for_directory(
     let mut names: Vec<_> = names.into_iter().collect();
     names.sort();
     match names.as_slice() {
-        [] => bail!(
-            "no managed service for current directory {}",
-            directory.display()
-        ),
+        [] => Err(RpcError::Protocol(ErrorObject {
+            code: "service_not_found".to_owned(),
+            message: format!(
+                "no managed service for current directory {}",
+                directory.display()
+            ),
+            details: Some(json!({ "directory": directory.display().to_string() })),
+        })
+        .into()),
         [name] => Ok(name.clone()),
         _ => bail!(
             "multiple services for directory {}; specify a service name: {}",

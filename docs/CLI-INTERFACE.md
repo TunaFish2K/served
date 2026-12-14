@@ -6,6 +6,7 @@
 cargo build --release --no-default-features
 served version --output json
 served list --output json
+served get api --output json
 served history api --list --output json
 served history api --output json
 served stop api --output json
@@ -13,41 +14,50 @@ served attach api --no-stdin | consumer
 producer | served attach api --stream
 ```
 
-## JSON 文档版本 3
+## JSON 输出版本 1（对齐公共协议 v1）
 
-版本 3 移除 `served run`、`served enable --workdir` 以及 `ServiceInfo.kind` 字段，所有受管服务
-统一为配置文件加 `enabled/` 纯软链接模型。
-公共 manager 协议为 NDJSON v1（详见 [PROTOCOL.md](PROTOCOL.md)），私有控制面位于 `control.sock`，内部 runner 协议为 v2。
+CLI `--output json` 是 [PROTOCOL.md](PROTOCOL.md) 公开 NDJSON v1 协议的**单次调用投影**：输入仍为普通 CLI 参数，输出复用同一套 `version: 1`、`Service`、`HistoryRecord` 和 `ErrorObject` 模型，仅去掉长连接专用的 `id` 与 `reply_to` 字段（不提供 `--legacy` 兼容开关，并移除旧无封套 `history --json`）。
 
 全局参数 `--output text|json` 可放在子命令前后，默认 text。
 程序参数分隔符 `--` 之后的参数属于子进程，不再由 served 解析。
 每次调用向 stdout 写一个 JSON 文档，以换行结束。stderr 留给诊断和 tracing。
 
 ```json
-{"schema_version":3,"ok":true,"data":{"services":[]}}
-{"schema_version":3,"ok":false,"error":{"code":"operation_failed","message":"..."}}
+{"version":1,"ok":true,"data":{"services":[]}}
+{"version":1,"ok":true,"data":null}
+{"version":1,"ok":false,"error":{"code":"service_not_found","message":"service \"api\" is not managed","details":{"name":"api"}}}
 ```
 
-成功文档不含 error，失败文档不含 data。调用方先检查退出码和 ok，再读取数据。
-首版错误码仅有 `invalid_arguments` 和 `operation_failed`；message 是诊断文本，不是稳定的错误分类。
-同一 schema_version 可增加字段；调用方应忽略未知字段。删除字段或改变字段含义需要新的 schema_version。
+成功文档不含 `error`，失败文档不含 `data`。无载荷命令的 `data` 及无附加信息时的 `error.details` 均显式输出 `null`。调用方先检查退出码和 `ok`，再读取数据。
+同一 `version` 可增加字段；调用方应忽略未知字段。删除字段或改变字段含义需要递增 `version`。
+
+### 错误码
+
+- 来自 `served.sock` 与 `control.sock` 的结构化错误（见 [PROTOCOL.md](PROTOCOL.md) 的 16 个错误码及 `details`，如 `service_not_found`、`service_already_managed`、`invalid_config`、`not_running`、`history_not_found`、`attach_busy` 等）原样透传。
+- CLI 侧补充错误码：
+  - `invalid_arguments`（退出码 `2`）：参数解析失败或不支持该模式组合。
+  - `manager_unavailable`（退出码 `1`，`details: {"socket": "..."}`）：无法连接 `served.sock` 或 `control.sock`。
+  - `service_not_found`（退出码 `1`，`details: {"directory": "..."}`）：省略服务名时当前目录无匹配服务。
+  - `history_not_found`（退出码 `1`，`details: {"name": "...", "run_id": "..."}`）：指定的 `run_id` 不存在。
+  - `operation_failed`（退出码 `1`）：其余本地环境或 I/O 失败（如缺少 `HOME`、内存日志请求 `--path` 等）。
+
+### 各命令 `data` 载荷
 
 | 命令 | data |
 | --- | --- |
-| version | version、variant（full/headless）、features（当前为 `["tui"]` 或 `[]`） |
-| list | services 数组 |
-| enable/start/stop/restart/disable/shutdown | 空对象 |
-| daemon --handoff/--relinquish | 空对象 |
-| edit --path、history --path | path |
-| history | service、id、current、persisted、raw_bytes、total_lines、content |
-| history --list | service、records 数组 |
+| `version` / `-V` / `--version` | `version`、`variant`（`full`/`headless`）、`features`（当前为 `["tui"]` 或 `[]`） |
+| `list` | `{"services": [Service, ...]}` |
+| `get [name]` | `{"service": Service}` |
+| `enable` / `start` / `stop` / `restart` | `{"service": Service}` |
+| `disable` / `shutdown` / `daemon --handoff\|--relinquish` | `null` |
+| `edit --path` / `history --path` | `{"path": "..."}` |
+| `history --list` | `{"service": "...", "records": [HistoryRecord, ...]}` |
+| `history` | `{"service", "run_id", "current", "persisted", "raw_bytes", "total_lines", "content"}` |
 
-services 每项包含 name、directory、config_file（可为空）、state、pid（可为空）、tty、restart、persist_logs、attach_active、output_tail。
-state 为 starting/running/restarting/stopped/failed。
-records 每项包含 id、bytes、current、persisted。
-历史内容经过终端控制序列清理；raw_bytes 是原始字节数，不是清理后内容的长度。
+- `Service` 与 [PROTOCOL.md](PROTOCOL.md) 完全一致：包含 `name`、`directory`、`config_file`（可为 `null`）、`state`、`pid`（可为 `null`）、`tty`、`restart`、`persist_logs`、`attach_active`、`output_tail`。`state` 为 `starting`/`running`/`restarting`/`stopped`/`failed`。
+- `HistoryRecord` 与 [PROTOCOL.md](PROTOCOL.md) 完全一致：包含 `run_id`、`bytes`、`current`、`persisted`。
+- `history` 内容经过终端控制序列清理；`raw_bytes` 是原始字节数，不是清理后内容的长度。
 
-旧 `history --json` 保持原先无封套的格式，与显式 `--output` 互斥。
 JSON 模式不启动编辑器，不运行 attach、前台 daemon 或内部 runner；这些组合和缺少子命令均在执行前报错。
 `-V`、`--version` 和 `version` 共用版本查询，文字输出为 `served <版本> (full/headless)`，均支持 `--output json`，参数前后顺序不限。
 版本选项仅用于顶层查询，与其他子命令混用会报参数错误；`--version version` 合并为一次查询。

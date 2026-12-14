@@ -155,7 +155,7 @@ clashes, and `.latest.started` stores that start time. `log_max_files` archives 
 
 With `persist_logs: false`, the runner keeps the current record and the latest 100 records in memory.
 They survive a manager restart and are cleared when the runner exits. `served history --stdout` and
-`--json` read both kinds. If persistent storage fails, the service falls back to memory history and
+`--output json` read both kinds. If persistent storage fails, the service falls back to memory history and
 the manager logs a warning.
 
 TTY history stores raw PTY bytes. Pipe history merges stdout and stderr in event order. History views
@@ -179,8 +179,8 @@ closes, attach reports the original error and does not retry.
 Public clients communicate with the manager over `$HOME/.local/state/served/runtime/served.sock`
 using the NDJSON v1 protocol (see [PROTOCOL.md](PROTOCOL.md)), while manager lifecycle controls
 (`shutdown`, `handoff`, `relinquish`) use the private `$HOME/.local/state/served/runtime/control.sock`
-(`0600`). CLI `--output json` remains at schema v3, and internal manager-to-runner IPC uses runner
-protocol v2.
+(`0600`). CLI `--output json` uses the aligned `version: 1` single-shot envelope (without connection
+`id`/`reply_to`), and internal manager-to-runner IPC uses runner protocol v2.
 
 Upgrading from older releases (`<= v0.18.0`, which used binary length-prefixed frames without
 `control.sock`) does not perform an in-place hot upgrade: both `install.sh` and `install-macos.sh`

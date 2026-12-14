@@ -558,15 +558,18 @@ async fn persistent_and_memory_history_survive_service_restarts() {
     let memory_json = Command::new(env!("CARGO_BIN_EXE_served"))
         .args(["history", "memory", "--run"])
         .arg(&memory_archive.run_id)
-        .arg("--json")
+        .args(["--output", "json"])
         .env("HOME", &home)
         .output()
         .expect("export memory history JSON");
     assert!(memory_json.status.success());
-    let memory_json: serde_json::Value =
+    let memory_doc: serde_json::Value =
         serde_json::from_slice(&memory_json.stdout).expect("parse history JSON");
+    assert_eq!(memory_doc["version"], 1);
+    assert_eq!(memory_doc["ok"], true);
+    let memory_json = &memory_doc["data"];
     assert_eq!(memory_json["service"], "memory");
-    assert_eq!(memory_json["id"], memory_archive.run_id);
+    assert_eq!(memory_json["run_id"], memory_archive.run_id);
     assert_eq!(memory_json["current"], false);
     assert_eq!(memory_json["persisted"], false);
     assert_eq!(memory_json["raw_bytes"], 64 * 1024);
@@ -2267,7 +2270,10 @@ async fn json_cli_manages_services_and_enumerates_history_without_prompts() {
     fn value(output: std::process::Output) -> serde_json::Value {
         assert!(output.status.success(), "{output:?}");
         let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(value["schema_version"], 3);
+        assert_eq!(value["version"], 1);
+        assert!(value.get("schema_version").is_none());
+        assert!(value.get("id").is_none());
+        assert!(value.get("reply_to").is_none());
         assert_eq!(value["ok"], true);
         value["data"].clone()
     }
@@ -2281,11 +2287,16 @@ async fn json_cli_manages_services_and_enumerates_history_without_prompts() {
         r#"{name:'wrapper-api',command:"printf '你好 hello\\n'; exec sleep 60",tty:false,restart:'never',persist_logs:false}"#,
     )
     .unwrap();
-    assert_eq!(
-        value(h.cli(&["--output", "json", "enable", "-f", "wrapper.json5"])),
-        serde_json::json!({})
-    );
+    let enabled = value(h.cli(&["--output", "json", "enable", "-f", "wrapper.json5"]));
+    assert_eq!(enabled["service"]["name"], "wrapper-api");
+    assert!(enabled["service"].get("kind").is_none());
     wait_for_output_tail(&h.paths, "wrapper-api", "hello").await;
+    let got = value(h.cli(&["get", "wrapper-api", "--output=json"]));
+    assert_eq!(got["service"]["name"], "wrapper-api");
+    assert_eq!(got["service"]["state"], "running");
+    let got_text = h.cli(&["get", "wrapper-api"]);
+    assert!(got_text.status.success());
+    assert!(String::from_utf8_lossy(&got_text.stdout).contains("wrapper-api"));
     let list = value(h.cli(&["list", "--output=json"]));
     assert_eq!(list["services"][0]["name"], "wrapper-api");
     assert!(list["services"][0].get("kind").is_none());
@@ -2297,33 +2308,51 @@ async fn json_cli_manages_services_and_enumerates_history_without_prompts() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|r| r["id"] == "latest" && r["persisted"] == false)
+            .any(|r| r["run_id"] == "latest" && r["persisted"] == false && r.get("id").is_none())
     );
     let history = value(h.cli(&["history", "wrapper-api", "--output=json"]));
+    assert_eq!(history["run_id"], "latest");
+    assert!(history.get("id").is_none());
     assert_eq!(history["content"], "你好 hello\n");
-    let legacy: serde_json::Value =
-        serde_json::from_slice(&h.cli(&["history", "wrapper-api", "--json"]).stdout).unwrap();
-    assert_eq!(legacy, history);
+    let missing_history = h.cli(&["history", "wrapper-api", "--run", "nope", "--output=json"]);
+    assert_eq!(missing_history.status.code(), Some(1));
+    let missing_history: serde_json::Value =
+        serde_json::from_slice(&missing_history.stdout).unwrap();
+    assert_eq!(missing_history["version"], 1);
+    assert_eq!(missing_history["error"]["code"], "history_not_found");
+    assert_eq!(missing_history["error"]["details"]["name"], "wrapper-api");
+    assert_eq!(missing_history["error"]["details"]["run_id"], "nope");
+    let legacy_flag = h.cli(&["history", "wrapper-api", "--json"]);
+    assert_eq!(legacy_flag.status.code(), Some(2));
     let text = h.cli(&["history", "wrapper-api"]);
     assert!(text.status.success());
     assert_eq!(text.stdout, "你好 hello\n".as_bytes());
-    assert_eq!(
-        value(h.cli(&["stop", "wrapper-api", "--output=json"])),
-        serde_json::json!({})
-    );
+    let stopped = value(h.cli(&["stop", "wrapper-api", "--output=json"]));
+    assert_eq!(stopped["service"]["name"], "wrapper-api");
+    assert_eq!(stopped["service"]["state"], "stopped");
     wait_for_state(&h.paths, "wrapper-api", ServiceState::Stopped).await;
     let rejection = h.cli(&["attach", "wrapper-api", "--output=json"]);
     assert_eq!(rejection.status.code(), Some(2));
-    assert_eq!(
-        value(h.cli(&["start", "wrapper-api", "--output=json"])),
-        serde_json::json!({})
-    );
+    let started = value(h.cli(&["start", "wrapper-api", "--output=json"]));
+    assert_eq!(started["service"]["name"], "wrapper-api");
     wait_for_state(&h.paths, "wrapper-api", ServiceState::Running).await;
-    value(h.cli(&["disable", "wrapper-api", "--output=json"]));
+    let restarted = value(h.cli(&["restart", "wrapper-api", "--output=json"]));
+    assert_eq!(restarted["service"]["name"], "wrapper-api");
+    wait_for_state(&h.paths, "wrapper-api", ServiceState::Running).await;
+    assert_eq!(
+        value(h.cli(&["disable", "wrapper-api", "--output=json"])),
+        serde_json::Value::Null
+    );
     let error = h.cli(&["start", "missing", "--output=json"]);
     assert_eq!(error.status.code(), Some(1));
     let error: serde_json::Value = serde_json::from_slice(&error.stdout).unwrap();
-    assert_eq!(error["error"]["code"], "operation_failed");
+    assert_eq!(error["version"], 1);
+    assert_eq!(error["error"]["code"], "service_not_found");
+    assert_eq!(error["error"]["details"]["name"], "missing");
+    let missing_dir = h.cli(&["get", "--output=json"]);
+    assert_eq!(missing_dir.status.code(), Some(1));
+    let missing_dir: serde_json::Value = serde_json::from_slice(&missing_dir.stdout).unwrap();
+    assert_eq!(missing_dir["error"]["code"], "service_not_found");
     h.shutdown().await;
 }
 

@@ -3,10 +3,7 @@ use std::{collections::BTreeMap, time::Duration};
 use anyhow::Result;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::{
-    config::LoadedService,
-    protocol::{HandoffStream, Target},
-};
+use crate::{config::LoadedService, ipc::HandoffStream};
 
 mod runtime;
 
@@ -92,13 +89,6 @@ pub fn backoff(attempt: u32) -> Duration {
         .saturating_mul(u128::from(multiplier))
         .min(BACKOFF_MAX.as_millis());
     Duration::from_millis(millis as u64)
-}
-
-pub fn target_name(target: &Target) -> Option<&str> {
-    match target {
-        Target::Name(name) => Some(name),
-        Target::Directory(_) => None,
-    }
 }
 
 #[cfg(test)]

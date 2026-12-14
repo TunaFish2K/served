@@ -142,7 +142,11 @@ Use lifecycle commands to manage registrations.
 Persistent logs by service name, including latest.log and rotated archives.
 Raw logs may contain terminal escape sequences; history --stdout and --json sanitize display content.
 .It Pa ~/.local/state/served/runtime/
-Private manager and runner sockets and metadata.
+Public manager socket
+.Pa ( served.sock ,
+NDJSON v1), private manager control socket
+.Pa ( control.sock ) ,
+and per-service runner sockets and metadata.
 These are runtime implementation files, not project configuration.
 .El
 .Sh EXAMPLES
@@ -162,10 +166,13 @@ These are runtime implementation files, not project configuration.
 }
 .Ed
 .Sh COMPATIBILITY
-Symlink-only registry entries (directory or explicit file) and removal of served run / enable --workdir
-use manager protocol v12 and CLI JSON schema v3.
-Client and manager must agree on the manager protocol version.
-Runner protocol v1 remains compatible with existing runners.
-Use the official installation upgrade path when updating an installed manager.
+Public clients communicate over
+.Pa served.sock
+using NDJSON protocol v1; private manager lifecycle controls use
+.Pa control.sock ;
+CLI JSON output uses schema v3; internal runner IPC uses protocol v2.
+Upgrading from releases using the legacy binary-framed protocol (<= v0.18.0) performs one controlled
+restart via the official installer; upgrades within the NDJSON v1 protocol era preserve runners via
+handoff or relinquish.
 .Sh SEE ALSO
 .Xr served 1

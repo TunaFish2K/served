@@ -11,12 +11,13 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tracing::warn;
 
 use crate::{
+    config::RestartPolicy,
     ipc::HandoffStream,
     logs::LogStore,
     process,
     runner_protocol::{
-        LaunchSpec, RunnerHistoryRecord, RunnerMetadata, RunnerRequest, RunnerResponse,
-        RunnerServiceState as ServiceState, RunnerStatus,
+        LaunchSpec, RunnerError, RunnerErrorCode, RunnerHistoryRecord, RunnerMetadata,
+        RunnerRequest, RunnerResponse, RunnerServiceState as ServiceState, RunnerStatus,
     },
     worker::{WORKER_EVENT_CAPACITY, WorkerCommand, WorkerEvent, spawn_service},
 };
@@ -31,7 +32,7 @@ pub use server::run;
 enum RunnerCommand {
     Request {
         request: RunnerRequest,
-        reply: oneshot::Sender<std::result::Result<RunnerResponse, String>>,
+        reply: oneshot::Sender<std::result::Result<RunnerResponse, RunnerError>>,
     },
     PrepareAttach {
         reply: oneshot::Sender<std::result::Result<String, AttachError>>,
@@ -45,7 +46,7 @@ enum RunnerCommand {
 
 #[derive(Debug)]
 enum AttachError {
-    Message(String),
+    Error(RunnerError),
     CrashLoop {
         name: String,
         recent_failures: u32,
@@ -128,27 +129,33 @@ impl RunnerState {
     async fn handle_request(
         &mut self,
         request: RunnerRequest,
-    ) -> std::result::Result<RunnerResponse, String> {
+    ) -> std::result::Result<RunnerResponse, RunnerError> {
+        let internal = |message: String| RunnerError::new(RunnerErrorCode::Internal, message);
         match request {
-            RunnerRequest::Hello { .. } => {
-                Err("runner handshake must be the first protocol message".to_owned())
-            }
+            RunnerRequest::Hello { .. } => Err(RunnerError::new(
+                RunnerErrorCode::InvalidRequest,
+                "runner handshake must be the first protocol message",
+            )),
             RunnerRequest::Configure {
                 spec,
                 log_directory,
             } => {
-                self.configure(spec, PathBuf::from(log_directory)).await?;
+                self.configure(spec, PathBuf::from(log_directory))
+                    .await
+                    .map_err(internal)?;
                 Ok(RunnerResponse::Ok)
             }
             RunnerRequest::Restart {
                 spec,
                 log_directory,
             } => {
-                self.restart(spec, PathBuf::from(log_directory)).await?;
+                self.restart(spec, PathBuf::from(log_directory))
+                    .await
+                    .map_err(internal)?;
                 Ok(RunnerResponse::Ok)
             }
             RunnerRequest::StopService => {
-                self.stop_service().await?;
+                self.stop_service().await.map_err(internal)?;
                 Ok(RunnerResponse::Ok)
             }
             RunnerRequest::StartService {
@@ -159,7 +166,9 @@ impl RunnerState {
                     self.state,
                     ServiceState::Starting | ServiceState::Running | ServiceState::Restarting
                 ) {
-                    self.restart(spec, PathBuf::from(log_directory)).await?;
+                    self.restart(spec, PathBuf::from(log_directory))
+                        .await
+                        .map_err(internal)?;
                 }
                 Ok(RunnerResponse::Ok)
             }
@@ -168,7 +177,10 @@ impl RunnerState {
                 log_directory,
             } => {
                 if self.spec.is_some() {
-                    return Err("runner is already configured".to_owned());
+                    return Err(RunnerError::new(
+                        RunnerErrorCode::InvalidRequest,
+                        "runner is already configured",
+                    ));
                 }
                 self.set_spec(spec, PathBuf::from(log_directory));
                 self.manually_stopped = true;
@@ -176,18 +188,22 @@ impl RunnerState {
                 Ok(RunnerResponse::Ok)
             }
             RunnerRequest::Stop => {
-                self.stop().await?;
+                self.stop().await.map_err(internal)?;
                 Ok(RunnerResponse::Ok)
             }
             RunnerRequest::Status => Ok(RunnerResponse::Status {
                 status: self.status(),
             }),
-            RunnerRequest::WatchStatus => {
-                Err("status watch requires its dedicated streaming path".to_owned())
-            }
-            RunnerRequest::Attach => Err("attach requires a raw socket handoff".to_owned()),
+            RunnerRequest::WatchStatus => Err(RunnerError::new(
+                RunnerErrorCode::InvalidRequest,
+                "status watch requires its dedicated streaming path",
+            )),
+            RunnerRequest::Attach => Err(RunnerError::new(
+                RunnerErrorCode::InvalidRequest,
+                "attach requires a raw socket handoff",
+            )),
             RunnerRequest::Resize { token, cols, rows } => {
-                self.resize(token, cols, rows).await?;
+                self.resize(token, cols, rows).await.map_err(internal)?;
                 Ok(RunnerResponse::Ok)
             }
             RunnerRequest::HistoryList => Ok(RunnerResponse::HistoryList {
@@ -206,13 +222,17 @@ impl RunnerState {
                     .collect(),
             }),
             RunnerRequest::HistoryChunk { id, offset, limit } => {
-                let logs = self
-                    .logs
-                    .as_mut()
-                    .ok_or_else(|| "runner has not been configured".to_owned())?;
-                let chunk = logs
-                    .read_chunk(&id, offset, limit)
-                    .map_err(|error| format!("read history {id:?}: {error}"))?;
+                let logs = self.logs.as_mut().ok_or_else(|| {
+                    RunnerError::new(RunnerErrorCode::Internal, "runner has not been configured")
+                })?;
+                let chunk = logs.read_chunk(&id, offset, limit).map_err(|error| {
+                    let code = match error.kind() {
+                        std::io::ErrorKind::NotFound => RunnerErrorCode::HistoryNotFound,
+                        std::io::ErrorKind::InvalidInput => RunnerErrorCode::InvalidRequest,
+                        _ => RunnerErrorCode::Internal,
+                    };
+                    RunnerError::new(code, format!("read history {id:?}: {error}"))
+                })?;
                 Ok(RunnerResponse::HistoryChunk {
                     id,
                     offset,
@@ -347,7 +367,10 @@ impl RunnerState {
 
     fn prepare_attach(&mut self) -> std::result::Result<String, AttachError> {
         let Some(spec) = self.spec.as_ref() else {
-            return Err(AttachError::Message("runner is not configured".to_owned()));
+            return Err(AttachError::Error(RunnerError::new(
+                RunnerErrorCode::Internal,
+                "runner is not configured",
+            )));
         };
         if self.worker.is_none() || !matches!(self.state, ServiceState::Running) {
             let recent_failures = self.failures.recent_count(Instant::now());
@@ -362,15 +385,15 @@ impl RunnerState {
                         .map(|path| path.display().to_string()),
                 });
             }
-            return Err(AttachError::Message(format!(
-                "service {:?} is not running",
-                self.name
+            return Err(AttachError::Error(RunnerError::new(
+                RunnerErrorCode::NotRunning,
+                format!("service {:?} is not running", self.name),
             )));
         }
         if spec.config.tty && self.attach_active {
-            return Err(AttachError::Message(format!(
-                "service {:?} already has an attach client",
-                self.name
+            return Err(AttachError::Error(RunnerError::new(
+                RunnerErrorCode::AttachBusy,
+                format!("service {:?} already has an attach client", self.name),
             )));
         }
         let token = format!("{:032x}", rand::random::<u128>());
@@ -434,18 +457,17 @@ impl RunnerState {
             .map(|spec| {
                 (
                     spec.config.tty,
-                    restart_name(spec.config.restart).to_owned(),
+                    spec.config.restart,
                     spec.config.persist_logs,
                 )
             })
-            .unwrap_or((false, "never".to_owned(), false));
+            .unwrap_or((false, RestartPolicy::Never, false));
         let recent_failures = self.failures.recent_count(Instant::now());
         RunnerStatus {
-            supports_start_stop: true,
             manually_stopped: self.manually_stopped,
             name: self.name.clone(),
             runner_pid: std::process::id(),
-            state: self.state.clone(),
+            state: self.state,
             pid: self.pid,
             pid_start_time: self.pid_start_time,
             tty,
@@ -587,7 +609,6 @@ impl RunnerState {
 
 fn initial_status(name: &str) -> RunnerStatus {
     RunnerStatus {
-        supports_start_stop: true,
         manually_stopped: false,
         name: name.to_owned(),
         runner_pid: std::process::id(),
@@ -595,7 +616,7 @@ fn initial_status(name: &str) -> RunnerStatus {
         pid: None,
         pid_start_time: None,
         tty: false,
-        restart: "never".to_owned(),
+        restart: RestartPolicy::Never,
         persist_logs: false,
         attach_active: false,
         output_tail: String::new(),
@@ -603,14 +624,6 @@ fn initial_status(name: &str) -> RunnerStatus {
         window_seconds: CRASH_WINDOW.as_secs(),
         latest_log: None,
         spec: None,
-    }
-}
-
-fn restart_name(policy: crate::config::RestartPolicy) -> &'static str {
-    match policy {
-        crate::config::RestartPolicy::Never => "never",
-        crate::config::RestartPolicy::OnFailure => "on-failure",
-        crate::config::RestartPolicy::Always => "always",
     }
 }
 

@@ -23,8 +23,8 @@ use tracing::warn;
 use super::{WorkerCommand, WorkerEvent, backoff};
 use crate::{
     config::LoadedService,
+    ipc::HandoffStream,
     logs::{MEMORY_LOG_LIMIT, attach_snapshot_from_bytes},
-    protocol::HandoffStream,
 };
 
 const TERMINATION_TIMEOUT: Duration = Duration::from_secs(5);

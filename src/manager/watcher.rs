@@ -1,4 +1,7 @@
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use tokio::{sync::mpsc, task::JoinHandle, time::sleep};
 
@@ -7,7 +10,7 @@ use crate::{
     runner_protocol::{RunnerRequest, RunnerResponse, RunnerStatus},
 };
 
-const LEGACY_STATUS_INTERVAL: Duration = Duration::from_secs(1);
+const RECONNECT_DELAY: Duration = Duration::from_millis(250);
 
 pub(super) enum RunnerUpdate {
     Status {
@@ -29,93 +32,68 @@ pub(super) fn spawn(
     updates: mpsc::Sender<RunnerUpdate>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut frame = match crate::runner_protocol::connect(&socket, &name).await {
-            Ok(frame) => frame,
-            Err(_) => {
-                poll_legacy(socket, name, generation, updates).await;
-                return;
-            }
-        };
-        if send_json(&mut frame, &RunnerRequest::WatchStatus)
-            .await
-            .is_err()
-        {
-            poll_legacy(socket, name, generation, updates).await;
-            return;
-        }
-
-        let first = match receive_json::<RunnerResponse>(&mut frame).await {
-            Ok(RunnerResponse::Status { status }) => status,
-            _ => {
-                poll_legacy(socket, name, generation, updates).await;
-                return;
-            }
-        };
-        if updates
-            .send(RunnerUpdate::Status {
-                name: name.clone(),
-                generation,
-                status: Box::new(first),
-            })
-            .await
-            .is_err()
-        {
-            return;
-        }
-
         loop {
-            match receive_json::<RunnerResponse>(&mut frame).await {
-                Ok(RunnerResponse::Status { status }) => {
+            match watch_once(&socket, &name, generation, &updates).await {
+                WatchEnd::ChannelClosed => return,
+                WatchEnd::Disconnected(error) => {
                     if updates
-                        .send(RunnerUpdate::Status {
+                        .send(RunnerUpdate::Unavailable {
                             name: name.clone(),
                             generation,
-                            status: Box::new(status),
+                            error,
                         })
                         .await
                         .is_err()
                     {
                         return;
                     }
-                }
-                Ok(_) | Err(_) => {
-                    poll_legacy(socket, name, generation, updates).await;
-                    return;
+                    sleep(RECONNECT_DELAY).await;
                 }
             }
         }
     })
 }
 
-async fn poll_legacy(
-    socket: PathBuf,
-    name: String,
+enum WatchEnd {
+    ChannelClosed,
+    Disconnected(String),
+}
+
+async fn watch_once(
+    socket: &Path,
+    name: &str,
     generation: u64,
-    updates: mpsc::Sender<RunnerUpdate>,
-) {
+    updates: &mpsc::Sender<RunnerUpdate>,
+) -> WatchEnd {
+    let mut frame = match crate::runner_protocol::connect(socket, name).await {
+        Ok(frame) => frame,
+        Err(error) => return WatchEnd::Disconnected(error.to_string()),
+    };
+    if let Err(error) = send_json(&mut frame, &RunnerRequest::WatchStatus).await {
+        return WatchEnd::Disconnected(error.to_string());
+    }
     loop {
-        let update =
-            match crate::runner_protocol::request(&socket, &name, RunnerRequest::Status).await {
-                Ok(RunnerResponse::Status { status }) => RunnerUpdate::Status {
-                    name: name.clone(),
-                    generation,
-                    status: Box::new(status),
-                },
-                Ok(response) => RunnerUpdate::Unavailable {
-                    name: name.clone(),
-                    generation,
-                    error: format!("unexpected runner status response: {response:?}"),
-                },
-                Err(error) => RunnerUpdate::Unavailable {
-                    name: name.clone(),
-                    generation,
-                    error: error.to_string(),
-                },
-            };
-        if updates.send(update).await.is_err() {
-            return;
+        match receive_json::<RunnerResponse>(&mut frame).await {
+            Ok(RunnerResponse::Status { status }) => {
+                if updates
+                    .send(RunnerUpdate::Status {
+                        name: name.to_owned(),
+                        generation,
+                        status: Box::new(status),
+                    })
+                    .await
+                    .is_err()
+                {
+                    return WatchEnd::ChannelClosed;
+                }
+            }
+            Ok(response) => {
+                return WatchEnd::Disconnected(format!(
+                    "unexpected runner watch response: {response:?}"
+                ));
+            }
+            Err(error) => return WatchEnd::Disconnected(error.to_string()),
         }
-        sleep(LEGACY_STATUS_INTERVAL).await;
     }
 }
 
@@ -123,6 +101,7 @@ async fn poll_legacy(
 mod tests {
     use super::*;
     use crate::{
+        config::RestartPolicy,
         ipc::{framed, receive_json, send_json},
         runner_protocol::{RUNNER_PROTOCOL_VERSION, RunnerServiceState},
     };
@@ -131,7 +110,6 @@ mod tests {
 
     fn stopped_status() -> RunnerStatus {
         RunnerStatus {
-            supports_start_stop: false,
             manually_stopped: false,
             name: "api".to_owned(),
             runner_pid: 42,
@@ -139,7 +117,7 @@ mod tests {
             pid: None,
             pid_start_time: None,
             tty: false,
-            restart: "no".to_owned(),
+            restart: RestartPolicy::Never,
             persist_logs: false,
             attach_active: false,
             output_tail: String::new(),
@@ -172,70 +150,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn falls_back_to_status_polling_for_an_older_v1_runner() {
+    async fn reports_unavailable_and_reconnects_after_watch_disconnect() {
         let directory = tempdir().expect("tempdir");
         let socket = directory.path().join("runner.sock");
         let listener = UnixListener::bind(&socket).expect("bind fake runner");
         let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.expect("watch connection");
+            let (stream, _) = listener.accept().await.expect("first watch");
             let mut frame = handshake(stream).await;
             assert!(matches!(
-                receive_json::<RunnerRequest>(&mut frame)
-                    .await
-                    .expect("watch request"),
-                RunnerRequest::WatchStatus
-            ));
-            drop(frame);
-
-            let (stream, _) = listener.accept().await.expect("legacy status connection");
-            let mut frame = handshake(stream).await;
-            assert!(matches!(
-                receive_json::<RunnerRequest>(&mut frame)
-                    .await
-                    .expect("status request"),
-                RunnerRequest::Status
-            ));
-            send_json(
-                &mut frame,
-                &RunnerResponse::Status {
-                    status: stopped_status(),
-                },
-            )
-            .await
-            .expect("status response");
-        });
-
-        let (updates, mut receiver) = mpsc::channel(4);
-        let watcher = spawn(socket, "api".to_owned(), 7, updates);
-        let update = timeout(Duration::from_secs(2), receiver.recv())
-            .await
-            .expect("watcher timeout")
-            .expect("watcher update");
-        assert!(matches!(
-            update,
-            RunnerUpdate::Status {
-                ref name,
-                generation: 7,
-                ref status,
-            } if name == "api" && matches!(status.state, RunnerServiceState::Stopped)
-        ));
-
-        watcher.abort();
-        server.await.expect("fake runner task");
-    }
-
-    #[tokio::test]
-    async fn keeps_polling_after_an_established_watch_disconnects() {
-        let directory = tempdir().expect("tempdir");
-        let socket = directory.path().join("runner.sock");
-        let listener = UnixListener::bind(&socket).expect("bind fake runner");
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.expect("watch connection");
-            let mut frame = handshake(stream).await;
-            assert!(matches!(
-                receive_json::<RunnerRequest>(&mut frame)
-                    .await
-                    .expect("watch request"),
+                receive_json::<RunnerRequest>(&mut frame).await.unwrap(),
                 RunnerRequest::WatchStatus
             ));
             send_json(
@@ -245,23 +168,22 @@ mod tests {
                 },
             )
             .await
-            .expect("initial status");
+            .unwrap();
             drop(frame);
 
-            let (stream, _) = listener.accept().await.expect("recovery status connection");
+            let (stream, _) = listener.accept().await.expect("reconnect watch");
             let mut frame = handshake(stream).await;
             assert!(matches!(
-                receive_json::<RunnerRequest>(&mut frame)
-                    .await
-                    .expect("status request"),
-                RunnerRequest::Status
+                receive_json::<RunnerRequest>(&mut frame).await.unwrap(),
+                RunnerRequest::WatchStatus
             ));
-            let mut status = stopped_status();
-            status.state = RunnerServiceState::Running;
-            status.pid = Some(99);
-            send_json(&mut frame, &RunnerResponse::Status { status })
+            let mut running = stopped_status();
+            running.state = RunnerServiceState::Running;
+            running.pid = Some(99);
+            send_json(&mut frame, &RunnerResponse::Status { status: running })
                 .await
-                .expect("status response");
+                .unwrap();
+            let _ = receive_json::<RunnerRequest>(&mut frame).await;
         });
 
         let (updates, mut receiver) = mpsc::channel(4);
@@ -269,16 +191,23 @@ mod tests {
         assert!(matches!(
             timeout(Duration::from_secs(2), receiver.recv())
                 .await
-                .expect("initial update timeout")
-                .expect("initial update"),
+                .unwrap()
+                .unwrap(),
             RunnerUpdate::Status { ref status, .. }
                 if matches!(status.state, RunnerServiceState::Stopped)
         ));
         assert!(matches!(
             timeout(Duration::from_secs(2), receiver.recv())
                 .await
-                .expect("recovery update timeout")
-                .expect("recovery update"),
+                .unwrap()
+                .unwrap(),
+            RunnerUpdate::Unavailable { generation: 9, .. }
+        ));
+        assert!(matches!(
+            timeout(Duration::from_secs(2), receiver.recv())
+                .await
+                .unwrap()
+                .unwrap(),
             RunnerUpdate::Status {
                 generation: 9,
                 ref status,

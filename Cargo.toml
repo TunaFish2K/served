@@ -13,6 +13,7 @@ tui = ["dep:ratatui", "dep:unicode-segmentation", "dep:unicode-width", "crosster
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
 chrono = "0.4"
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.28"

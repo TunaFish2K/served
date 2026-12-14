@@ -15,7 +15,9 @@ use tracing::{info, warn};
 use super::{AttachError, CRASH_WINDOW, RunnerCommand, RunnerState, initial_status};
 use crate::{
     ipc::{framed, into_handoff, receive_json, send_json},
-    runner_protocol::{RUNNER_PROTOCOL_VERSION, RunnerRequest, RunnerResponse, RunnerStatus},
+    runner_protocol::{
+        RUNNER_PROTOCOL_VERSION, RunnerErrorCode, RunnerRequest, RunnerResponse, RunnerStatus,
+    },
 };
 
 pub async fn run(name: String, socket_path: PathBuf) -> Result<()> {
@@ -127,6 +129,7 @@ async fn handle_connection(
             send_json(
                 &mut frame,
                 &RunnerResponse::Error {
+                    code: RunnerErrorCode::InvalidRequest,
                     message: format!("unsupported runner protocol version {version}"),
                 },
             )
@@ -137,6 +140,7 @@ async fn handle_connection(
             send_json(
                 &mut frame,
                 &RunnerResponse::Error {
+                    code: RunnerErrorCode::InvalidRequest,
                     message: format!("runner belongs to service {name:?}, not {expected_name:?}"),
                 },
             )
@@ -147,6 +151,7 @@ async fn handle_connection(
             send_json(
                 &mut frame,
                 &RunnerResponse::Error {
+                    code: RunnerErrorCode::InvalidRequest,
                     message: "runner handshake required".to_owned(),
                 },
             )
@@ -194,8 +199,15 @@ async fn handle_connection(
                         .await
                         .context("send runner attach stream")?;
                 }
-                Err(AttachError::Message(message)) => {
-                    send_json(&mut frame, &RunnerResponse::Error { message }).await?;
+                Err(AttachError::Error(error)) => {
+                    send_json(
+                        &mut frame,
+                        &RunnerResponse::Error {
+                            code: error.code,
+                            message: error.message,
+                        },
+                    )
+                    .await?;
                 }
                 Err(AttachError::CrashLoop {
                     name,
@@ -226,7 +238,10 @@ async fn handle_connection(
         let response = receiver.await.context("receive runner response")?;
         let response = match response {
             Ok(response) => response,
-            Err(message) => RunnerResponse::Error { message },
+            Err(error) => RunnerResponse::Error {
+                code: error.code,
+                message: error.message,
+            },
         };
         send_json(&mut frame, &response).await?;
         if stop && matches!(response, RunnerResponse::Ok) {

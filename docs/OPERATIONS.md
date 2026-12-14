@@ -165,8 +165,9 @@ strip ANSI and invisible control sequences.
 
 An attach session first shows the latest 48 cleaned lines of the current run (about 16 KiB at most).
 This snapshot is never sent to the service and does not reproduce the PTY screen state. The previous
-screen is restored when the session ends. If the control connection drops, the client reconnects in
-the background and sends the terminal size again. Detaching does not reset the PTY size.
+screen is restored when the session ends. Terminal dimensions are sent in the initial `attach`
+request and updated inline via `attach_resize` events on the same NDJSON connection. Detaching does
+not reset the PTY size.
 
 The runner counts non-zero exits and start errors in a rolling 60-second window. If attach finds the
 service stopped after three failures, it reports a crash loop. In an interactive terminal it then asks
@@ -175,7 +176,14 @@ closes, attach reports the original error and does not retry.
 
 ## Compatibility
 
-Client and manager use manager protocol v12 (CLI JSON schema v3). Runner protocol v1 stays compatible
-with existing runners. A handoff can keep an older runner that does not support `start`/`stop`. Those
-commands then return an error and leave it unchanged. To upgrade such a service, disable it and enable
-it again. In-memory history is lost; persistent logs remain.
+Public clients communicate with the manager over `$HOME/.local/state/served/runtime/served.sock`
+using the NDJSON v1 protocol (see [PROTOCOL.md](PROTOCOL.md)), while manager lifecycle controls
+(`shutdown`, `handoff`, `relinquish`) use the private `$HOME/.local/state/served/runtime/control.sock`
+(`0600`). CLI `--output json` remains at schema v3, and internal manager-to-runner IPC uses runner
+protocol v2.
+
+Upgrading from older releases (`<= v0.18.0`, which used binary length-prefixed frames without
+`control.sock`) does not perform an in-place hot upgrade: both `install.sh` and `install-macos.sh`
+detect the legacy protocol socket layout, print a prominent notice, and perform a single controlled
+restart so the manager and runners cleanly switch to NDJSON v1 and runner protocol v2. Subsequent
+upgrades within the same protocol era continue to use zero-downtime `handoff` and `relinquish`.

@@ -168,7 +168,11 @@ valid symlinked services.
 
 *~/.local/state/served/runtime/*
 
-> Private manager and runner sockets and metadata.
+> Public manager socket
+> (*served.sock*,
+> NDJSON v1), private manager control socket
+> (*control.sock*),
+> and per-service runner sockets and metadata.
 > These are runtime implementation files, not project configuration.
 
 # EXAMPLES
@@ -189,11 +193,14 @@ valid symlinked services.
 
 # COMPATIBILITY
 
-Symlink-only registry entries (directory or explicit file) and removal of served run / enable --workdir
-use manager protocol v12 and CLI JSON schema v3.
-Client and manager must agree on the manager protocol version.
-Runner protocol v1 remains compatible with existing runners.
-Use the official installation upgrade path when updating an installed manager.
+Public clients communicate over
+*served.sock*
+using NDJSON protocol v1; private manager lifecycle controls use
+*control.sock*;
+CLI JSON output uses schema v3; internal runner IPC uses protocol v2.
+Upgrading from releases using the legacy binary-framed protocol (&lt;= v0.18.0) performs one controlled
+restart via the official installer; upgrades within the NDJSON v1 protocol era preserve runners via
+handoff or relinquish.
 
 # SEE ALSO
 

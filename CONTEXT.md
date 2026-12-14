@@ -14,8 +14,7 @@
 - **管道服务**：配置为 `tty: false` 的服务。它的 attach 会话只显示实时输出。
 - **PTY 尺寸同步**：活动的 TTY attach 客户端把终端 rows 和 cols 应用到 runner 持有的
   PTY。该行为由 `syncRowsCols` 控制，不会回放终端屏幕状态。
-- **Attach**：TUI 的 `a` 操作和 `served attach [name]` 命令使用的同一种命名 raw socket
-  交接。
+- **Attach**：TUI 的 `a` 操作和 `served attach [name]` 命令使用的同一种单连接 NDJSON v1 终端/管道流会话（`attach_output` / `attach_input` / `attach_resize` / `attach_detach` / `attach_closed`）。
 - **输出历史**：runner 按每次进程运行记录的 stdout/stderr 或 PTY 输出。它不是 shell
   命令历史，也不能回放成终端屏幕。
 - **历史位置**：TUI 显示的从 1 开始的逻辑行位置 `current/total`。它统计清理后的
@@ -47,6 +46,13 @@
 
 ## 已确认的决策
 
+- ADR 0018 定义对外 NDJSON v1 公共协议（详见 [docs/PROTOCOL.md](docs/PROTOCOL.md)）、私有控制 socket 与内部 runner 协议 v2：
+  - `served.sock` 全面切换为 NDJSON v1（单行紧凑 JSON + `\n`，客户端上限 1 MiB，服务端上限 8 MiB），统一封套（`version: 1`、`id`、`Request`/`Response`/`Event`）与 16 个结构化错误码；
+  - 新增 `get` 与 `watch`（初始快照 + 按服务名脏状态合并推送 `service_updated` / `service_removed` / `manager_closing`），TUI 改为实时 `watch` 订阅，不再 250ms 轮询 `list`；
+  - `attach` 升级为单连接双向 NDJSON + 严格 RFC 4648 Base64 事件流，内联支持初始 `cols`/`rows` 与 `attach_resize` / `attach_detach`，移除独立的第二个 resize socket；
+  - `shutdown`、`handoff`、`relinquish` 迁至私有 `$HOME/.local/state/served/runtime/control.sock`（`0600`），公共 `served.sock` 拒绝控制面操作；
+  - 内部 `runner_protocol` 升至 v2，引入结构化 `RunnerErrorCode` 并移除旧 runner 轮询回退与历史兼容字段；跨大版本（从 `<= v0.18.0`）升级由安装器检测并执行一次受控重启，同代升级继续零停机 `handoff` / `relinquish`。
+
 - ADR 0017 收敛服务与注册表模型，替代 ADR 0011、ADR 0016 以及 ADR 0014 的 `--workdir` 与双轨
   JSON 注册表：
   - 移除 `served run`、`~/.config/served/run/`、`transient.json` 与 `ServiceKind`；
@@ -56,7 +62,7 @@
     配置文件本身（`enable -f`）；
   - 启动时如检测到遗留的 `enabled/` 非软链接条目、`~/.config/served/run/` 或 `transient.json`，
     输出清晰警告并忽略（保留原文件不删除），不影响合规软链接服务运行；安装/升级脚本同步输出醒目提示。
-  - manager 协议升级至 v12，CLI JSON schema 升级至 v3（移除 `kind` 字段）；runner 协议仍为 v1。
+  - CLI JSON schema 为 v3（移除 `kind` 字段）。
 
 - ADR 0015 定义 start/stop：stop 保留注册、runner 和历史，取消自动重启；start 只启动
   已受管的停止服务，运行、启动或退避中为无操作，不读取配置。真正 start 前重新加载并校验
@@ -64,9 +70,9 @@
 - 手动停止跨存活 runner 的 manager handoff、relinquish 和崩溃接管保留；接管不应用
   编辑后的配置。manager 存活时重建 runner 保留已知意图；两者都丢失时不承诺恢复。
   正常 shutdown 后重启 manager 或主机重启，所有已启用服务都会恢复。
-- 公共协议 v9 引入 Start/Stop，当前协议为 v12。runner additive v1 增加 StartService、StopService、
-  ConfigureStopped 及默认缺省的能力和停止标记。旧 Stop 继续完整关闭 runner。
-  旧 runner 的新操作报错，不自动迁移；disable 后重新 enable 会丢失内存历史。
+- 公共协议为 NDJSON v1（详见 [docs/PROTOCOL.md](docs/PROTOCOL.md)），内置 `start`/`stop` 操作；
+  私有控制面位于 `control.sock`；内部 runner 协议为 v2（原生支持 `StartService`、`StopService`、
+  `ConfigureStopped` 与 `WatchStatus` 流式推送，不再保留旧 v1 runner 兼容层）。
 - TUI 采用 [无框单列设计规范](docs/TUI-DESIGN.md)：Enter 打开动作菜单，? 显示上下文帮助。
   保留 a/s/x/r/h/d 快捷键，disable 默认取消；移除随机 tips，管理页使用紧凑工作区，页脚跟随正文；阅读页使用全尺寸区域，窄屏页脚使用相邻两行。
 
@@ -86,7 +92,7 @@
   指向配置文件本身。restart 和恢复直接沿软链接目标重新加载配置。
 - 服务名全局唯一，多个服务可共用工作目录。管理命令只支持名称或当前目录，不增加 `-f`。
   目录匹配多个服务时列出排序后的名称并拒绝操作。
-- `ServiceInfo.directory` 表示最终工作目录，`config_file` 表示已加载的配置路径。runner 只接收
+- `Service.directory` 表示最终工作目录，`config_file`（`string | null`）表示已加载的配置路径。runner 只接收
   解析后的目录，不接收来源元数据或原始 `cwd`。
 
 - macOS 和 Linux/glibc 都支持 amd64、arm64。每种宿主架构都能构建同一系统的另一架构。
@@ -126,9 +132,9 @@
 - TTY 和管道输出都按 raw 字节捕获。历史显示会移除 ANSI 和其他不安全控制序列，raw
   文件保持不变。
 - `syncRowsCols` 默认值为 `true`，下次服务启动或重启时生效。管道服务不会使用它。
-- 尺寸控制使用单独的长连接 framed manager connection、opaque attach token 和版本化
-  协议。客户端立即发送初始终端尺寸，随后轮询变化；控制连接失败后使用退避重连。detach
-  后保留最后的 PTY 尺寸；新建 PTY 使用默认尺寸。
+- 尺寸控制在同一个 attach NDJSON 连接上完成：客户端在 `attach` 请求中传入可选初始 `cols`/`rows`，
+  随后约每 250ms 轮询变化并发送 `attach_resize` 事件。`syncRowsCols: false` 时静默忽略尺寸请求；
+  detach 后保留最后的 PTY 尺寸，新建 PTY 使用默认尺寸。
 - system service 模板以实例用户身份运行，拒绝 root，不覆盖该用户的主组，设置 `NoNewPrivileges=no`，并使用其规范
   home 作为登录环境和工作目录。每个服务默认在 Linux 下启用 `noNewPrivileges: true`（可通过配置关闭）。system manager 的 home 展开不属于服务路径约定。
 - `/usr/local/bin/served` 和 `served@.service` 是共享文件；每个实例的 socket、registry、
@@ -145,28 +151,23 @@
   runner；服务 stop/restart 保留 runner 及其历史。
 - runner 状态包含有上限的内存历史、重启退避和近期崩溃窗口。manager 重启不会清除这些
   状态。已有 attach 流是 manager 代理，在 manager 替换时会断开。
-- manager 维护 runner 状态缓存，`served list` 和 TUI 列表只读取缓存。新 runner 通过
-  additive v1 `WatchStatus` 长连接推送初始状态和后续变化。旧 v1 runner 不认识该请求时，
-  manager 自动退回每秒一次的 `Status` 轮询。runner 协议继续保持 additive v1。
+- manager 维护 runner 状态缓存并通过 `WatchHub` 向 `watch` 订阅者按服务名合并推送增量状态，
+  `served list` 和 TUI 列表直接读取缓存/实时推送。runner 通过 v2 `WatchStatus` 长连接推送初始状态和后续变化。
 - TTY 和管道服务共用一个 worker supervisor。进程退出、stop、restart、attach、resize、
   进程组终止和输出分发只有一套状态机；PTY 和 pipe 只保留各自的进程与 I/O 适配代码。
-- framed Unix transport、公共 manager 协议和私有 runner 协议分别拥有独立模块。runner wire
+- NDJSON 传输、公共 manager 协议（`served.sock`）、私有控制面协议（`control.sock`）、framed Unix 传输和私有 runner 协议（v2）分别拥有独立模块。runner wire
   DTO 不复用 manager DTO，日志存储记录也不作为 wire DTO 使用。
 
 ## 兼容性
 
-`Request::Attach { name }` 仍然使用服务名称。manager 根据受管服务定义选择 PTY 或管道
-relay。协议版本 3 增加精确的清理后历史行数。版本 5 增加结构化崩溃循环 attach 诊断，
-以及 manager handoff 和 shutdown 请求。版本 6 为 handoff 增加目标可执行文件的绝对路径，
-并增加 relinquish 请求。版本 9 增加 Start/Stop 请求。版本 12 移除 `Run`、`ServiceKind` 和
-`Enable.workdir`；客户端与 manager 必须同步升级。
+公共客户端协议为 NDJSON v1（详见 [docs/PROTOCOL.md](docs/PROTOCOL.md)），运行于
+`$HOME/.local/state/served/runtime/served.sock`。握手阶段严格校验 `"version": 1`，拒绝不匹配版本。
+`attach` 接受服务名与可选初始终端尺寸，并在同一连接上通过 Base64 NDJSON 事件承载终端/管道 I/O、
+内联 `attach_resize` 与 `attach_detach`，无需第二个控制连接。
 
-成功 attach 仍返回 opaque token。尺寸控制使用单独 framed connection 上的
-`Request::Resize` 消息。Runner IPC 使用独立的 additive v1 协议。manager 升级后仍可接管
-已有 runner。新 manager 先尝试状态订阅，也兼容只支持请求式状态查询的旧 v1 runner。
-握手阶段会拒绝版本不匹配。raw PTY 字节不会与 control frame 混合。
-
-历史请求使用同一 manager IPC，并且需要当前的 manager 二进制。
+内部守护进程控制（`shutdown`、`handoff`、`relinquish`）独立运行于 `$HOME/.local/state/served/runtime/control.sock`；
+内部 runner IPC 使用 v2 协议，带结构化 `RunnerErrorCode`。从旧版二进制 framed 协议（`<= v0.18.0`）升级到
+NDJSON v1 时不做跨大版本热升级，由安装器自动执行一次受控重启；同代升级继续支持零停机 `handoff` 与 `relinquish`。
 
 ## 无头构建与 CLI 封装
 
@@ -175,4 +176,4 @@ relay。协议版本 3 增加精确的清理后历史行数。版本 5 增加结
 - `--output json` 使用版本化成功／错误封套；旧 `history --json` 保持兼容。字段、退出码和非交互行为见 [CLI 接口](docs/CLI-INTERFACE.md)。
 - 四个平台同时提供 full/headless 二进制和安装包；在线安装 `--variant` 可显式切换，省略时保留已安装类型。包内程序名称和服务单元不随类型变化。
 
-仅 handoff/relinquish 在握手阶段兼容旧 manager v9/v10/v11，确保升级时保留 runner；普通服务操作不降级。
+跨协议大版本（从 `<= v0.18.0` 二进制 framed 协议）升级不做热替换，安装器自动执行一次性受控重启；同代版本通过 `control.sock` 执行零停机 handoff/relinquish。

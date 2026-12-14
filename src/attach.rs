@@ -1,5 +1,9 @@
-use crate::{client, editor, paths::ServedPaths};
-use anyhow::{Context, Result};
+use crate::{
+    client, editor,
+    paths::ServedPaths,
+    protocol::{AttachCloseReason, AttachServerEvent, decode_base64},
+};
+use anyhow::{Context, Result, bail};
 use crossterm::{
     cursor::{MoveTo, Show},
     execute,
@@ -17,12 +21,9 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    time::interval,
-};
+use tokio::time::interval;
 
 pub async fn attach(
     paths: ServedPaths,
@@ -32,21 +33,23 @@ pub async fn attach(
 ) -> Result<()> {
     let interactive =
         !stream && !no_stdin && io::stdin().is_terminal() && io::stdout().is_terminal();
-    let result = match name {
-        Some(name) => client::attach(&paths, name.clone())
-            .await
-            .map(|session| (name, session)),
-        None => {
-            let directory = std::env::current_dir().context("read current directory")?;
-            client::attach_current(&paths, directory).await
-        }
+    let initial_size = interactive.then(current_terminal_size).flatten();
+    let (cols, rows) = match initial_size {
+        Some((cols, rows)) => (Some(cols), Some(rows)),
+        None => (None, None),
     };
-    let (service_name, session) = match result {
+    let directory = std::env::current_dir().context("read current directory")?;
+    let service_name = client::resolve_name(&paths, name, &directory).await?;
+    let session = match client::attach(&paths, &service_name, cols, rows).await {
         Ok(session) => session,
         Err(error) => return handle_direct_attach_error(error, interactive).await,
     };
     let _screen = interactive.then(AttachScreen::enter).transpose()?;
-    attach_session(&paths, service_name, session, interactive, !no_stdin, true).await
+    attach_session(session, interactive, !no_stdin, true, initial_size).await
+}
+
+pub(crate) fn current_terminal_size() -> Option<(u16, u16)> {
+    size().ok().filter(|&(cols, rows)| cols > 0 && rows > 0)
 }
 
 async fn handle_direct_attach_error(error: anyhow::Error, interactive: bool) -> Result<()> {
@@ -124,86 +127,6 @@ impl Drop for AttachScreen {
     }
 }
 
-struct ResizeController<'a> {
-    paths: &'a ServedPaths,
-    name: String,
-    token: String,
-    frame: Option<crate::protocol::Frame>,
-    current_size: Option<(u16, u16)>,
-    applied_size: Option<(u16, u16)>,
-    retry_at: Instant,
-    retry_delay: Duration,
-}
-
-impl<'a> ResizeController<'a> {
-    const BASE_RETRY: Duration = Duration::from_millis(250);
-    const MAX_RETRY: Duration = Duration::from_secs(5);
-
-    fn new(paths: &'a ServedPaths, name: String, token: String) -> Self {
-        Self {
-            paths,
-            name,
-            token,
-            frame: None,
-            current_size: None,
-            applied_size: None,
-            retry_at: Instant::now(),
-            retry_delay: Self::BASE_RETRY,
-        }
-    }
-
-    async fn sync(&mut self) {
-        if let Ok((cols, rows)) = size() {
-            if cols > 0 && rows > 0 {
-                self.current_size = Some((cols, rows));
-            }
-        }
-        let Some((cols, rows)) = self.current_size else {
-            return;
-        };
-
-        if self.frame.is_none() {
-            if Instant::now() < self.retry_at {
-                return;
-            }
-            match client::open_resize_control(self.paths).await {
-                Ok(frame) => {
-                    self.frame = Some(frame);
-                    self.applied_size = None;
-                    self.retry_delay = Self::BASE_RETRY;
-                }
-                Err(_) => {
-                    self.schedule_retry();
-                    return;
-                }
-            }
-        }
-
-        if self.applied_size == Some((cols, rows)) {
-            return;
-        }
-        let result = match self.frame.as_mut() {
-            Some(frame) => client::send_resize(frame, &self.name, &self.token, cols, rows).await,
-            None => return,
-        };
-        match result {
-            Ok(()) => {
-                self.applied_size = Some((cols, rows));
-                self.retry_delay = Self::BASE_RETRY;
-            }
-            Err(_) => {
-                self.frame = None;
-                self.schedule_retry();
-            }
-        }
-    }
-
-    fn schedule_retry(&mut self) {
-        self.retry_at = Instant::now() + self.retry_delay;
-        self.retry_delay = self.retry_delay.saturating_mul(2).min(Self::MAX_RETRY);
-    }
-}
-
 /// Cancellation is reported to the executable after terminal guards are dropped.
 #[derive(Debug, thiserror::Error)]
 #[error("attach interrupted by signal {0}")]
@@ -262,22 +185,15 @@ impl Drop for Input {
 }
 
 pub(crate) async fn attach_session(
-    paths: &ServedPaths,
-    name: String,
     session: client::AttachSession,
     interactive: bool,
     read_stdin: bool,
     handle_signals: bool,
+    mut applied_size: Option<(u16, u16)>,
 ) -> Result<()> {
-    let client::AttachSession { stream, token } = session;
-    let (mut socket_read, mut socket_write) = tokio::io::split(stream);
+    let (info, mut reader, mut writer) = session.split();
     let mut input = read_stdin.then(Input::start);
     let mut stdout = Output::new()?;
-    let mut output = [0_u8; 8192];
-    let mut resize = ResizeController::new(paths, name, token);
-    if interactive {
-        resize.sync().await;
-    }
     let mut resize_tick = interval(Duration::from_millis(250));
     // Embedded attach inherits the TUI's signal policy. Tokio signal handlers
     // remain installed after dropping a receiver, so do not register them there.
@@ -293,25 +209,62 @@ pub(crate) async fn attach_session(
                 value = async { input.as_mut().unwrap().receiver.recv().await }, if input.is_some() => {
                     match value.transpose()? {
                         Some(bytes) if !bytes.is_empty() => {
-                            if interactive && bytes.contains(&0x03) { return Ok(()); }
-                            socket_write.write_all(&bytes).await?;
+                            if interactive && bytes.contains(&0x03) {
+                                let _ = writer.send_detach().await;
+                                return Ok(());
+                            }
+                            if info.writable {
+                                writer.send_input(&bytes).await?;
+                            }
                         }
                         _ => {
-                            if interactive { return Ok(()); }
-                            // Do not half-close: existing runners treat socket EOF as detach.
+                            if interactive {
+                                let _ = writer.send_detach().await;
+                                return Ok(());
+                            }
+                            // In stream mode, stdin EOF stops reading stdin while output continues.
                             input = None;
                         }
                     }
                 }
-                count = socket_read.read(&mut output) => {
-                    let count = count?;
-                    if count == 0 { return Ok(()); }
-                    if let Err(error) = stdout.write_all(&output[..count]).await {
-                        if error.kind() == io::ErrorKind::BrokenPipe { return Ok(()); }
-                        return Err(error.into());
+                event = reader.next_event() => {
+                    match event? {
+                        Some(AttachServerEvent::AttachOutput { chunk }) => {
+                            let bytes = decode_base64(&chunk)
+                                .map_err(|message| anyhow::anyhow!("{message}"))?;
+                            if let Err(error) = stdout.write_all(&bytes).await {
+                                if error.kind() == io::ErrorKind::BrokenPipe {
+                                    let _ = writer.send_detach().await;
+                                    return Ok(());
+                                }
+                                return Err(error.into());
+                            }
+                        }
+                        Some(AttachServerEvent::AttachClosed { reason, message }) => {
+                            match reason {
+                                AttachCloseReason::Eof
+                                | AttachCloseReason::Detached
+                                | AttachCloseReason::ManagerClosing => return Ok(()),
+                                AttachCloseReason::Error => {
+                                    bail!(
+                                        "{}",
+                                        message.unwrap_or_else(|| "attach session closed with error".to_owned())
+                                    );
+                                }
+                            }
+                        }
+                        None => return Ok(()),
                     }
                 }
-                _ = resize_tick.tick(), if interactive => resize.sync().await,
+                _ = resize_tick.tick(), if interactive && info.tty => {
+                    if let Some((cols, rows)) = current_terminal_size() {
+                        if applied_size != Some((cols, rows))
+                            && writer.send_resize(cols, rows).await.is_ok()
+                        {
+                            applied_size = Some((cols, rows));
+                        }
+                    }
+                }
             }
         }
     };

@@ -6,32 +6,55 @@ use std::{
     },
     path::{Path, PathBuf},
     process::Command,
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
 use tokio::{
-    io::copy_bidirectional,
+    io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
     signal::unix::{SignalKind, signal},
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
 };
 use tracing::{info, warn};
 
-use super::{AttachSetup, DaemonExit, ManagerState, PrepareAttachError};
+use super::{
+    AttachSetup, DaemonExit, ManagerState,
+    watch_hub::{WatchHub, WatchSubscription},
+};
 use crate::{
     config::manager_environment,
+    control_protocol::{
+        ControlErrResponse, ControlOkResponse, ControlOp, parse_control_frame_error,
+        parse_control_request,
+    },
+    ndjson::{
+        CLIENT_MAX_LINE_BYTES, FrameReadError, NdjsonReader, SERVER_MAX_LINE_BYTES, write_ndjson,
+    },
     paths::ServedPaths,
-    protocol::{HandoffStream, Request, Response, framed, into_handoff, receive_json, send_json},
+    protocol::{
+        ATTACH_CHUNK_MAX_RAW_BYTES, AttachClientEvent, AttachCloseReason, AttachOkData,
+        AttachServerEvent, ClosingReason, ErrResponsePacket, OkResponsePacket, ProtocolError,
+        RequestOp, ServerMeta, Service, WatchEvent, decode_base64, encode_base64,
+        frame_error_to_response, parse_attach_client_event, parse_rpc_request,
+    },
+    runner_protocol::RunnerRequest,
 };
 
 enum ManagerCommand {
     Request {
-        request: Request,
-        reply: oneshot::Sender<std::result::Result<Response, String>>,
+        op: RequestOp,
+        reply: oneshot::Sender<std::result::Result<Value, ProtocolError>>,
+    },
+    Watch {
+        reply: oneshot::Sender<(Vec<Service>, WatchSubscription)>,
     },
     Attach {
         name: String,
-        reply: oneshot::Sender<std::result::Result<AttachSetup, PrepareAttachError>>,
+        cols: Option<u16>,
+        rows: Option<u16>,
+        reply: oneshot::Sender<std::result::Result<AttachSetup, ProtocolError>>,
     },
     Shutdown {
         reply: oneshot::Sender<std::result::Result<(), String>>,
@@ -45,14 +68,31 @@ enum ManagerCommand {
 
 pub async fn run_daemon(paths: ServedPaths) -> Result<DaemonExit> {
     bootstrap_paths(&paths)?;
-    let (listener, socket_path, generation_path) = bind_manager_socket(&paths).await?;
+    let (public_listener, public_socket_path) =
+        bind_socket(&paths.socket_path(), "manager").await?;
+    let (control_listener, control_socket_path) =
+        match bind_socket(&paths.control_socket_path(), "manager control").await {
+            Ok(bound) => bound,
+            Err(error) => {
+                let _ = fs::remove_file(&public_socket_path);
+                return Err(error);
+            }
+        };
+    let generation_path = write_generation(&paths)?;
     // Register before scanning/reaping so an exit during startup cannot be missed.
     let mut sigchld = signal(SignalKind::child()).context("install SIGCHLD handler")?;
     let mut inherited = super::reaper::InheritedRunners::capture(&paths);
     inherited.reap();
     let (commands, mut command_receiver) = mpsc::channel(64);
     let (runner_updates, mut runner_update_receiver) = mpsc::channel(256);
-    let mut state = ManagerState::new(paths, manager_environment(), runner_updates);
+    let (closing_tx, closing_rx) = watch::channel::<Option<ClosingReason>>(None);
+    let watch_hub = WatchHub::default();
+    let mut state = ManagerState::new(
+        paths,
+        manager_environment(),
+        runner_updates,
+        watch_hub.clone(),
+    );
     state.restore_services().await;
     info!("served manager is ready");
 
@@ -63,34 +103,51 @@ pub async fn run_daemon(paths: ServedPaths) -> Result<DaemonExit> {
 
     loop {
         tokio::select! {
-            accepted = listener.accept() => {
+            accepted = public_listener.accept() => {
                 let (stream, _) = accepted.context("accept manager connection")?;
                 let commands = commands.clone();
+                let closing_rx = closing_rx.clone();
                 tokio::spawn(async move {
-                    if let Err(error) = handle_connection(stream, commands).await {
+                    if let Err(error) = handle_public_connection(stream, commands, closing_rx).await {
                         warn!(%error, "manager connection ended with error");
                     }
                 });
             }
+            accepted = control_listener.accept() => {
+                let (stream, _) = accepted.context("accept control connection")?;
+                let commands = commands.clone();
+                tokio::spawn(async move {
+                    if let Err(error) = handle_control_connection(stream, commands).await {
+                        warn!(%error, "control connection ended with error");
+                    }
+                });
+            }
             Some(command) = command_receiver.recv() => match command {
-                ManagerCommand::Request { request, reply } => {
-                    let result = state.handle_request(request).await;
+                ManagerCommand::Request { op, reply } => {
+                    let result = state.handle_request(op).await;
                     let _ = reply.send(result);
                 }
-                ManagerCommand::Attach { name, reply } => {
-                    let _ = reply.send(state.prepare_attach(name).await);
+                ManagerCommand::Watch { reply } => {
+                    let subscription = state.subscribe_watch();
+                    let _ = reply.send(subscription);
+                }
+                ManagerCommand::Attach { name, cols, rows, reply } => {
+                    let _ = reply.send(state.prepare_attach(name, cols, rows).await);
                 }
                 ManagerCommand::Shutdown { reply, finished } => {
+                    notify_closing(&watch_hub, &closing_tx, ClosingReason::Shutdown).await;
                     let result = state.stop_all().await;
                     let _ = reply.send(result);
                     let _ = finished.await;
                     break;
                 }
                 ManagerCommand::Handoff { executable } => {
+                    notify_closing(&watch_hub, &closing_tx, ClosingReason::Handoff).await;
                     handoff_executable = Some(executable);
                     break;
                 }
                 ManagerCommand::Relinquish => {
+                    notify_closing(&watch_hub, &closing_tx, ClosingReason::Relinquish).await;
                     relinquished = true;
                     break;
                 }
@@ -100,10 +157,12 @@ pub async fn run_daemon(paths: ServedPaths) -> Result<DaemonExit> {
             }
             _ = sigchld.recv() => inherited.reap(),
             _ = sigterm.recv() => {
+                notify_closing(&watch_hub, &closing_tx, ClosingReason::Shutdown).await;
                 let _ = state.stop_all().await;
                 break;
             }
             _ = sigint.recv() => {
+                notify_closing(&watch_hub, &closing_tx, ClosingReason::Shutdown).await;
                 let _ = state.stop_all().await;
                 break;
             }
@@ -111,8 +170,10 @@ pub async fn run_daemon(paths: ServedPaths) -> Result<DaemonExit> {
         }
     }
 
-    drop(listener);
-    let _ = fs::remove_file(&socket_path);
+    drop(public_listener);
+    drop(control_listener);
+    let _ = fs::remove_file(&public_socket_path);
+    let _ = fs::remove_file(&control_socket_path);
     let _ = fs::remove_file(&generation_path);
     if let Some(executable) = handoff_executable {
         reexec_manager(&executable).context("handoff manager process")?;
@@ -122,6 +183,17 @@ pub async fn run_daemon(paths: ServedPaths) -> Result<DaemonExit> {
     } else {
         DaemonExit::Stopped
     })
+}
+
+async fn notify_closing(
+    watch_hub: &WatchHub,
+    closing_tx: &watch::Sender<Option<ClosingReason>>,
+    reason: ClosingReason,
+) {
+    watch_hub.broadcast_closing(reason);
+    let _ = closing_tx.send(Some(reason));
+    // Give active watch/attach tasks a brief window to flush their closing frames.
+    tokio::time::sleep(Duration::from_millis(50)).await;
 }
 
 fn bootstrap_paths(paths: &ServedPaths) -> Result<()> {
@@ -147,13 +219,12 @@ fn bootstrap_paths(paths: &ServedPaths) -> Result<()> {
     Ok(())
 }
 
-async fn bind_manager_socket(paths: &ServedPaths) -> Result<(UnixListener, PathBuf, PathBuf)> {
-    let socket_path = paths.socket_path();
-    if let Ok(metadata) = fs::symlink_metadata(&socket_path) {
+async fn bind_socket(socket_path: &Path, label: &str) -> Result<(UnixListener, PathBuf)> {
+    if let Ok(metadata) = fs::symlink_metadata(socket_path) {
         if metadata.file_type().is_socket() {
-            match UnixStream::connect(&socket_path).await {
+            match UnixStream::connect(socket_path).await {
                 Ok(_) => bail!(
-                    "manager already running; socket is in use at {}",
+                    "{label} already running; socket is in use at {}",
                     socket_path.display()
                 ),
                 Err(error)
@@ -162,136 +233,432 @@ async fn bind_manager_socket(paths: &ServedPaths) -> Result<(UnixListener, PathB
                         std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
                     ) =>
                 {
-                    fs::remove_file(&socket_path).context("remove stale manager socket")?;
+                    fs::remove_file(socket_path)
+                        .with_context(|| format!("remove stale {label} socket"))?;
                 }
                 Err(error) => {
                     return Err(error).with_context(|| {
-                        format!("check existing manager socket {}", socket_path.display())
+                        format!("check existing {label} socket {}", socket_path.display())
                     });
                 }
             }
         } else {
             bail!(
-                "manager socket path is not a socket: {}",
+                "{label} socket path is not a socket: {}",
                 socket_path.display()
             );
         }
     }
-    let listener = UnixListener::bind(&socket_path)
-        .with_context(|| format!("bind manager socket {}", socket_path.display()))?;
-    fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))
-        .context("set manager socket permissions")?;
+    let listener = UnixListener::bind(socket_path)
+        .with_context(|| format!("bind {label} socket {}", socket_path.display()))?;
+    fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("set {label} socket permissions"))?;
+    Ok((listener, socket_path.to_owned()))
+}
+
+fn write_generation(paths: &ServedPaths) -> Result<PathBuf> {
     let generation_path = paths.manager_generation();
     let generation = format!("{:032x}", rand::random::<u128>());
     fs::write(&generation_path, generation)
         .with_context(|| format!("write manager generation {}", generation_path.display()))?;
     fs::set_permissions(&generation_path, fs::Permissions::from_mode(0o600))
         .context("set manager generation permissions")?;
-    Ok((listener, socket_path, generation_path))
+    Ok(generation_path)
 }
 
-async fn handle_connection(
+async fn handle_public_connection(
     stream: UnixStream,
     commands: mpsc::Sender<ManagerCommand>,
+    closing_rx: watch::Receiver<Option<ClosingReason>>,
 ) -> Result<()> {
-    let mut frame = framed(stream);
-    let hello = receive_json::<Request>(&mut frame).await?;
-    match hello {
-        Request::Hello { version } if version == crate::protocol::PROTOCOL_VERSION => {
-            send_json(
-                &mut frame,
-                &Response::Hello {
-                    version: crate::protocol::PROTOCOL_VERSION,
-                },
-            )
-            .await?;
-        }
-        Request::Hello { version } => {
-            send_json(
-                &mut frame,
-                &Response::Error {
-                    message: format!("unsupported protocol version {version}"),
-                },
-            )
-            .await?;
-            return Ok(());
-        }
-        _ => {
-            send_json(
-                &mut frame,
-                &Response::Error {
-                    message: "protocol handshake required".to_owned(),
-                },
-            )
-            .await?;
-            return Ok(());
-        }
-    }
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = NdjsonReader::new(read_half);
+    let mut handshake_done = false;
 
     loop {
-        let request = match receive_json::<Request>(&mut frame).await {
-            Ok(request) => request,
-            Err(_) => return Ok(()),
-        };
-        match request {
-            Request::Attach { name } => {
-                let (reply, receiver) = oneshot::channel();
-                commands
-                    .send(ManagerCommand::Attach { name, reply })
-                    .await
-                    .context("prepare manager attach")?;
-                match receiver.await.context("receive manager attach response")? {
-                    Ok(setup) => {
-                        send_json(&mut frame, &Response::Attach { token: setup.token }).await?;
-                        let client_stream = into_handoff(frame).context("handoff client socket")?;
-                        proxy_attach(client_stream, setup.runner_stream).await;
-                    }
-                    Err(PrepareAttachError::Message(message)) => {
-                        send_json(&mut frame, &Response::Error { message }).await?;
-                    }
-                    Err(PrepareAttachError::CrashLoop {
-                        name,
-                        recent_failures,
-                        latest_log,
-                    }) => {
-                        send_json(
-                            &mut frame,
-                            &Response::AttachUnavailable {
-                                name,
-                                recent_failures,
-                                window_seconds: 60,
-                                latest_log,
-                            },
-                        )
-                        .await?;
-                    }
+        let map = match reader.read_object(CLIENT_MAX_LINE_BYTES).await {
+            Ok(map) => map,
+            Err(error) => {
+                if let Some(parsed) = frame_error_to_response(error) {
+                    let _ = write_ndjson(&mut write_half, &parsed.response, SERVER_MAX_LINE_BYTES)
+                        .await;
                 }
                 return Ok(());
             }
-            Request::ManagerHandoff { executable } => {
+        };
+
+        let request = match parse_rpc_request(map, handshake_done) {
+            Ok(request) => request,
+            Err(error) => {
+                let _ = write_ndjson(&mut write_half, &error.response, SERVER_MAX_LINE_BYTES).await;
+                if error.disconnect {
+                    return Ok(());
+                }
+                continue;
+            }
+        };
+
+        match request.op {
+            RequestOp::Hello { .. } => {
+                handshake_done = true;
+                let response = OkResponsePacket::new(
+                    request.id,
+                    json!({
+                        "server": ServerMeta {
+                            name: "served".to_owned(),
+                            version: env!("CARGO_PKG_VERSION").to_owned(),
+                        }
+                    }),
+                );
+                write_ndjson(&mut write_half, &response, SERVER_MAX_LINE_BYTES).await?;
+            }
+            RequestOp::Watch => {
+                let (reply, receiver) = oneshot::channel();
+                commands
+                    .send(ManagerCommand::Watch { reply })
+                    .await
+                    .context("subscribe watch")?;
+                let (services, subscription) =
+                    receiver.await.context("receive watch subscription")?;
+                let response = OkResponsePacket::new(request.id, json!({ "services": services }));
+                write_ndjson(&mut write_half, &response, SERVER_MAX_LINE_BYTES).await?;
+                run_watch_stream(reader, write_half, subscription).await;
+                return Ok(());
+            }
+            RequestOp::Attach { name, cols, rows } => {
+                let (reply, receiver) = oneshot::channel();
+                commands
+                    .send(ManagerCommand::Attach {
+                        name,
+                        cols,
+                        rows,
+                        reply,
+                    })
+                    .await
+                    .context("prepare attach")?;
+                match receiver.await.context("receive attach setup")? {
+                    Ok(setup) => {
+                        let response = OkResponsePacket::new(
+                            request.id,
+                            AttachOkData {
+                                service: setup.service.clone(),
+                                tty: setup.tty,
+                                writable: setup.writable,
+                            },
+                        );
+                        write_ndjson(&mut write_half, &response, SERVER_MAX_LINE_BYTES).await?;
+                        run_attach_stream(reader, write_half, setup, closing_rx).await;
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        let response = ErrResponsePacket::new(Some(request.id), error);
+                        write_ndjson(&mut write_half, &response, SERVER_MAX_LINE_BYTES).await?;
+                    }
+                }
+            }
+            op => {
+                let (reply, receiver) = oneshot::channel();
+                commands
+                    .send(ManagerCommand::Request { op, reply })
+                    .await
+                    .context("send command to manager")?;
+                match receiver.await.context("receive manager response")? {
+                    Ok(data) => {
+                        let response = OkResponsePacket::new(request.id, data);
+                        write_ndjson(&mut write_half, &response, SERVER_MAX_LINE_BYTES).await?;
+                    }
+                    Err(error) => {
+                        let response = ErrResponsePacket::new(Some(request.id), error);
+                        write_ndjson(&mut write_half, &response, SERVER_MAX_LINE_BYTES).await?;
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn run_watch_stream(
+    mut reader: NdjsonReader<tokio::net::unix::OwnedReadHalf>,
+    mut writer: tokio::net::unix::OwnedWriteHalf,
+    subscription: WatchSubscription,
+) {
+    loop {
+        tokio::select! {
+            incoming = reader.read_object(CLIENT_MAX_LINE_BYTES) => {
+                match incoming {
+                    Err(FrameReadError::Eof | FrameReadError::Io(_)) => return,
+                    Ok(map) => {
+                        let reply_to = map
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .filter(|v| !v.is_empty())
+                            .map(str::to_owned);
+                        let response = ErrResponsePacket::new(
+                            reply_to,
+                            ProtocolError::invalid_state(
+                                "client packets are not allowed in Watch mode",
+                            ),
+                        );
+                        let _ = write_ndjson(&mut writer, &response, SERVER_MAX_LINE_BYTES).await;
+                        return;
+                    }
+                    Err(_) => {
+                        let response = ErrResponsePacket::new(
+                            None,
+                            ProtocolError::invalid_state(
+                                "client packets are not allowed in Watch mode",
+                            ),
+                        );
+                        let _ = write_ndjson(&mut writer, &response, SERVER_MAX_LINE_BYTES).await;
+                        return;
+                    }
+                }
+            }
+            (events, closing) = subscription.next_batch() => {
+                for event in events {
+                    if write_ndjson(&mut writer, &event.into_packet(), SERVER_MAX_LINE_BYTES)
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                if let Some(reason) = closing {
+                    let packet = WatchEvent::ManagerClosing { reason }.into_packet();
+                    let _ = write_ndjson(&mut writer, &packet, SERVER_MAX_LINE_BYTES).await;
+                    return;
+                }
+            }
+        }
+    }
+}
+
+async fn run_attach_stream(
+    mut reader: NdjsonReader<tokio::net::unix::OwnedReadHalf>,
+    mut writer: tokio::net::unix::OwnedWriteHalf,
+    setup: AttachSetup,
+    mut closing_rx: watch::Receiver<Option<ClosingReason>>,
+) {
+    let AttachSetup {
+        service,
+        tty,
+        writable,
+        token,
+        runner_socket,
+        runner_stream,
+    } = setup;
+    let (mut runner_read, mut runner_write) = tokio::io::split(runner_stream);
+    let mut output_buf = vec![0_u8; ATTACH_CHUNK_MAX_RAW_BYTES];
+
+    loop {
+        tokio::select! {
+            biased;
+            changed = closing_rx.changed() => {
+                if changed.is_ok() && closing_rx.borrow().is_some() {
+                    drop(runner_read);
+                    drop(runner_write);
+                    send_attach_closed(&mut writer, AttachCloseReason::ManagerClosing, None).await;
+                    return;
+                }
+            }
+            read_result = runner_read.read(&mut output_buf) => {
+                match read_result {
+                    Ok(0) => {
+                        send_attach_closed(&mut writer, AttachCloseReason::Eof, None).await;
+                        return;
+                    }
+                    Ok(count) => {
+                        let chunk = encode_base64(&output_buf[..count]);
+                        let packet = AttachServerEvent::AttachOutput { chunk }.into_packet();
+                        if write_ndjson(&mut writer, &packet, SERVER_MAX_LINE_BYTES).await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(error) => {
+                        send_attach_closed(
+                            &mut writer,
+                            AttachCloseReason::Error,
+                            Some(format!("runner attach stream error: {error}")),
+                        )
+                        .await;
+                        return;
+                    }
+                }
+            }
+            incoming = reader.read_object(CLIENT_MAX_LINE_BYTES) => {
+                match incoming {
+                    Err(FrameReadError::Eof | FrameReadError::Io(_)) => {
+                        return;
+                    }
+                    Err(FrameReadError::FrameTooLarge { max_bytes }) => {
+                        drop(runner_read);
+                        drop(runner_write);
+                        send_attach_closed(
+                            &mut writer,
+                            AttachCloseReason::Error,
+                            Some(format!("attach frame exceeds {max_bytes} bytes")),
+                        )
+                        .await;
+                        return;
+                    }
+                    Err(FrameReadError::InvalidJson(message)) => {
+                        drop(runner_read);
+                        drop(runner_write);
+                        send_attach_closed(&mut writer, AttachCloseReason::Error, Some(message))
+                            .await;
+                        return;
+                    }
+                    Ok(map) => {
+                        let event = match parse_attach_client_event(map) {
+                            Ok(event) => event,
+                            Err(message) => {
+                                drop(runner_read);
+                                drop(runner_write);
+                                send_attach_closed(
+                                    &mut writer,
+                                    AttachCloseReason::Error,
+                                    Some(message),
+                                )
+                                .await;
+                                return;
+                            }
+                        };
+                        match event {
+                            AttachClientEvent::AttachInput { chunk } => {
+                                if chunk.is_empty() {
+                                    continue;
+                                }
+                                let decoded = match decode_base64(&chunk) {
+                                    Ok(bytes) => bytes,
+                                    Err(message) => {
+                                        drop(runner_read);
+                                        drop(runner_write);
+                                        send_attach_closed(
+                                            &mut writer,
+                                            AttachCloseReason::Error,
+                                            Some(message),
+                                        )
+                                        .await;
+                                        return;
+                                    }
+                                };
+                                if !writable {
+                                    continue;
+                                }
+                                if runner_write.write_all(&decoded).await.is_err() {
+                                    send_attach_closed(&mut writer, AttachCloseReason::Eof, None)
+                                        .await;
+                                    return;
+                                }
+                            }
+                            AttachClientEvent::AttachResize { cols, rows } => {
+                                if !tty {
+                                    continue;
+                                }
+                                let _ = crate::runner_protocol::request(
+                                    &runner_socket,
+                                    &service,
+                                    RunnerRequest::Resize {
+                                        token: token.clone(),
+                                        cols,
+                                        rows,
+                                    },
+                                )
+                                .await;
+                            }
+                            AttachClientEvent::AttachDetach => {
+                                drop(runner_read);
+                                drop(runner_write);
+                                send_attach_closed(&mut writer, AttachCloseReason::Detached, None)
+                                    .await;
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn send_attach_closed(
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+    reason: AttachCloseReason,
+    message: Option<String>,
+) {
+    let packet = AttachServerEvent::AttachClosed { reason, message }.into_packet();
+    let _ = write_ndjson(writer, &packet, SERVER_MAX_LINE_BYTES).await;
+}
+
+async fn handle_control_connection(
+    stream: UnixStream,
+    commands: mpsc::Sender<ManagerCommand>,
+) -> Result<()> {
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = NdjsonReader::new(read_half);
+    let mut handshake_done = false;
+
+    loop {
+        let map = match reader.read_object(CLIENT_MAX_LINE_BYTES).await {
+            Ok(map) => map,
+            Err(error) => {
+                if let Some(parsed) = parse_control_frame_error(error) {
+                    let _ = write_ndjson(&mut write_half, &parsed.response, SERVER_MAX_LINE_BYTES)
+                        .await;
+                }
+                return Ok(());
+            }
+        };
+
+        let request = match parse_control_request(map, handshake_done) {
+            Ok(request) => request,
+            Err(error) => {
+                let _ = write_ndjson(&mut write_half, &error.response, SERVER_MAX_LINE_BYTES).await;
+                if error.disconnect {
+                    return Ok(());
+                }
+                continue;
+            }
+        };
+
+        match request.op {
+            ControlOp::Hello => {
+                handshake_done = true;
+                let response = ControlOkResponse::new(request.id, Value::Null);
+                write_ndjson(&mut write_half, &response, SERVER_MAX_LINE_BYTES).await?;
+            }
+            ControlOp::Handoff { executable } => {
                 let executable = match validate_handoff_executable(&executable) {
                     Ok(executable) => executable,
                     Err(message) => {
-                        send_json(&mut frame, &Response::Error { message }).await?;
+                        let response = ControlErrResponse::new(
+                            Some(request.id),
+                            "invalid_request",
+                            message,
+                            None,
+                        );
+                        write_ndjson(&mut write_half, &response, SERVER_MAX_LINE_BYTES).await?;
                         return Ok(());
                     }
                 };
-                send_json(&mut frame, &Response::Ok).await?;
+                let response = ControlOkResponse::new(request.id, Value::Null);
+                write_ndjson(&mut write_half, &response, SERVER_MAX_LINE_BYTES).await?;
                 commands
                     .send(ManagerCommand::Handoff { executable })
                     .await
                     .context("request manager handoff")?;
                 return Ok(());
             }
-            Request::ManagerRelinquish => {
-                send_json(&mut frame, &Response::Ok).await?;
+            ControlOp::Relinquish => {
+                let response = ControlOkResponse::new(request.id, Value::Null);
+                write_ndjson(&mut write_half, &response, SERVER_MAX_LINE_BYTES).await?;
                 commands
                     .send(ManagerCommand::Relinquish)
                     .await
                     .context("request manager relinquish")?;
                 return Ok(());
             }
-            Request::ManagerShutdown => {
+            ControlOp::Shutdown => {
                 let (reply, receiver) = oneshot::channel();
                 let (finished_sender, finished_receiver) = oneshot::channel();
                 commands
@@ -301,32 +668,28 @@ async fn handle_connection(
                     })
                     .await
                     .context("request manager shutdown")?;
-                let response = match receiver.await.context("receive manager shutdown")? {
-                    Ok(()) => Response::Ok,
-                    Err(message) => Response::Error { message },
-                };
-                let _ = send_json(&mut frame, &response).await;
+                match receiver.await.context("receive manager shutdown")? {
+                    Ok(()) => {
+                        let response = ControlOkResponse::new(request.id, Value::Null);
+                        let _ =
+                            write_ndjson(&mut write_half, &response, SERVER_MAX_LINE_BYTES).await;
+                    }
+                    Err(message) => {
+                        let response = ControlErrResponse::new(
+                            Some(request.id),
+                            "internal_error",
+                            message,
+                            None,
+                        );
+                        let _ =
+                            write_ndjson(&mut write_half, &response, SERVER_MAX_LINE_BYTES).await;
+                    }
+                }
                 let _ = finished_sender.send(());
                 return Ok(());
             }
-            request => {
-                let (reply, receiver) = oneshot::channel();
-                commands
-                    .send(ManagerCommand::Request { request, reply })
-                    .await
-                    .context("send command to manager")?;
-                let response = match receiver.await.context("receive manager response")? {
-                    Ok(response) => response,
-                    Err(message) => Response::Error { message },
-                };
-                send_json(&mut frame, &response).await?;
-            }
         }
     }
-}
-
-async fn proxy_attach(mut client: HandoffStream, mut runner: HandoffStream) {
-    let _ = copy_bidirectional(&mut client, &mut runner).await;
 }
 
 fn validate_handoff_executable(value: &str) -> std::result::Result<PathBuf, String> {

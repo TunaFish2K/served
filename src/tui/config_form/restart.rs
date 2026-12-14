@@ -3,7 +3,7 @@ use super::view;
 use crate::{
     client,
     paths::ServedPaths,
-    protocol::{Request, Response, ServiceInfo, ServiceState, Target},
+    protocol::{Service, ServiceState},
 };
 use anyhow::{Context, Result, bail};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -12,7 +12,7 @@ use std::{future::Future, io, path::Path, time::Duration};
 
 type Screen = Terminal<CrosstermBackend<io::Stdout>>;
 
-fn active(service: &ServiceInfo) -> bool {
+fn active(service: &Service) -> bool {
     matches!(
         service.state,
         ServiceState::Running | ServiceState::Starting | ServiceState::Restarting
@@ -20,10 +20,10 @@ fn active(service: &ServiceInfo) -> bool {
 }
 
 fn matching_service(
-    services: Vec<ServiceInfo>,
+    services: Vec<Service>,
     file: &Path,
     bound_name: Option<&str>,
-) -> Result<Option<ServiceInfo>> {
+) -> Result<Option<Service>> {
     let file = std::fs::canonicalize(file).context("Cannot resolve the saved configuration")?;
     let mut matches = services.into_iter().filter(|service| {
         bound_name.is_none_or(|name| service.name == name)
@@ -44,19 +44,12 @@ async fn lookup(
     paths: &ServedPaths,
     file: &Path,
     bound_name: Option<&str>,
-) -> Result<Option<ServiceInfo>> {
-    let response = tokio::time::timeout(
-        Duration::from_secs(2),
-        client::request(paths, Request::List),
-    )
-    .await
-    .context("Cannot check service state: manager did not respond within two seconds")?
-    .context("Cannot check service state")?;
-    match response {
-        Response::Services { services } => matching_service(services, file, bound_name),
-        Response::Error { message } => bail!("Cannot check service state: {message}"),
-        _ => bail!("Cannot check service state: unexpected manager response"),
-    }
+) -> Result<Option<Service>> {
+    let services = tokio::time::timeout(Duration::from_secs(2), client::list(paths))
+        .await
+        .context("Cannot check service state: manager did not respond within two seconds")?
+        .context("Cannot check service state")?;
+    matching_service(services, file, bound_name)
 }
 
 async fn operation<T>(
@@ -140,25 +133,16 @@ pub(super) async fn after_save(
         if !active(&current) {
             bail!("Restart skipped: the service is no longer running. Use Start when ready.");
         }
-        let response = tokio::time::timeout(
+        tokio::time::timeout(
             Duration::from_secs(10),
-            client::request(
-                paths,
-                Request::Restart {
-                    target: Target::Name(service.name.clone()),
-                },
-            ),
+            client::restart(paths, &service.name),
         )
         .await
         .context(
             "Restart did not respond within ten seconds; check the service state before retrying",
         )?
         .context("Restart failed")?;
-        match response {
-            Response::Ok => Ok(()),
-            Response::Error { message } => bail!("Restart failed: {message}"),
-            _ => bail!("Restart failed: unexpected manager response"),
-        }
+        Ok(())
     })
     .await
 }
@@ -166,15 +150,15 @@ pub(super) async fn after_save(
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn service(file: &Path, name: &str) -> ServiceInfo {
-        ServiceInfo {
+    fn service(file: &Path, name: &str) -> Service {
+        Service {
             config_file: Some(file.display().to_string()),
             name: name.into(),
             directory: "/same/workdir".into(),
             state: ServiceState::Running,
             pid: Some(1),
             tty: true,
-            restart: "never".into(),
+            restart: crate::config::RestartPolicy::Never,
             persist_logs: false,
             attach_active: false,
             output_tail: String::new(),

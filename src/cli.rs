@@ -11,7 +11,7 @@ use crate::{
     logs::DEFAULT_CHUNK_LIMIT,
     manager,
     paths::ServedPaths,
-    protocol::{HistoryRecord, Request, Response, Target},
+    protocol::{EnableKind, HistoryRecord},
     runner,
 };
 use anyhow::{Context, Result, bail};
@@ -331,50 +331,31 @@ async fn execute(command: Option<Command>, json_output: bool) -> Result<Value> {
         Some(Command::Exec { .. }) => unreachable!("exec handled before loading paths"),
         Some(Command::Enable { file }) => {
             let current = std::env::current_dir().context("read current directory")?;
-            client::expect_ok(
-                &paths,
-                Request::Enable {
-                    directory: current.display().to_string(),
-                    file: file.map(|path| current.join(path).display().to_string()),
-                },
-            )
-            .await?;
+            let (kind, path) = match file {
+                Some(file) => (EnableKind::File, current.join(file)),
+                None => (EnableKind::Directory, current),
+            };
+            client::enable(&paths, kind, &path).await?;
         }
         Some(Command::Disable { name }) => {
-            client::expect_ok(
-                &paths,
-                Request::Disable {
-                    target: client::target(name, std::env::current_dir()?),
-                },
-            )
-            .await?
+            let current = std::env::current_dir().context("read current directory")?;
+            let service = client::resolve_name(&paths, name, &current).await?;
+            client::disable(&paths, &service).await?;
         }
         Some(Command::Restart { name }) => {
-            client::expect_ok(
-                &paths,
-                Request::Restart {
-                    target: client::target(name, std::env::current_dir()?),
-                },
-            )
-            .await?
+            let current = std::env::current_dir().context("read current directory")?;
+            let service = client::resolve_name(&paths, name, &current).await?;
+            client::restart(&paths, &service).await?;
         }
         Some(Command::Start { name }) => {
-            client::expect_ok(
-                &paths,
-                Request::Start {
-                    target: client::target(name, std::env::current_dir()?),
-                },
-            )
-            .await?
+            let current = std::env::current_dir().context("read current directory")?;
+            let service = client::resolve_name(&paths, name, &current).await?;
+            client::start(&paths, &service).await?;
         }
         Some(Command::Stop { name }) => {
-            client::expect_ok(
-                &paths,
-                Request::Stop {
-                    target: client::target(name, std::env::current_dir()?),
-                },
-            )
-            .await?
+            let current = std::env::current_dir().context("read current directory")?;
+            let service = client::resolve_name(&paths, name, &current).await?;
+            client::stop(&paths, &service).await?;
         }
         Some(Command::Attach {
             name,
@@ -391,10 +372,11 @@ async fn execute(command: Option<Command>, json_output: bool) -> Result<Value> {
             json,
             list,
         }) => {
-            let target = client::target(name, std::env::current_dir()?);
+            let current = std::env::current_dir().context("read current directory")?;
+            let service = client::resolve_name(&paths, name, &current).await?;
             return print_history(
                 &paths,
-                target,
+                &service,
                 HistoryOptions {
                     run,
                     editor,
@@ -428,23 +410,20 @@ fn run_exec(no_new_privileges: bool, argv: Vec<String>) -> Result<Value> {
 }
 
 async fn print_list(paths: &ServedPaths, json_output: bool) -> Result<Value> {
-    let response = client::request(paths, Request::List).await?;
-    let Response::Services { services } = response else {
-        bail!("unexpected manager response")
-    };
+    let services = client::list(paths).await?;
     let data = json!({"services": services.iter().map(output::Service::from).collect::<Vec<_>>()});
     let mut text = String::new();
     for service in services {
         text.push_str(&format!(
             "{:<18} {:<11} pid={:<7} tty={} restart={} {}\n",
             service.name,
-            format_state(&service.state),
+            service.state.as_str(),
             service
                 .pid
                 .map(|pid| pid.to_string())
                 .unwrap_or_else(|| "-".to_owned()),
             service.tty,
-            service.restart,
+            service.restart.as_str(),
             service.directory
         ));
     }
@@ -465,7 +444,7 @@ struct HistoryOptions {
 
 async fn print_history(
     paths: &ServedPaths,
-    target: Target,
+    service: &str,
     options: HistoryOptions,
     json_output: bool,
 ) -> Result<Value> {
@@ -477,16 +456,7 @@ async fn print_history(
         json,
         list,
     } = options;
-    let response = client::request(
-        paths,
-        Request::HistoryList {
-            target: target.clone(),
-        },
-    )
-    .await?;
-    let Response::HistoryList { service, records } = response else {
-        bail!("unexpected manager response")
-    };
+    let (service, records) = client::history_list(paths, service).await?;
     if list {
         if !json_output {
             let text = records
@@ -494,7 +464,7 @@ async fn print_history(
                 .map(|r| {
                     format!(
                         "{} {} B {}{}\n",
-                        r.id,
+                        r.run_id,
                         r.bytes,
                         if r.persisted { "disk" } else { "memory" },
                         if r.current { " current" } else { "" }
@@ -510,7 +480,7 @@ async fn print_history(
     let id = run.unwrap_or_else(|| "latest".to_owned());
     let record = records
         .into_iter()
-        .find(|record| record.id == id)
+        .find(|record| record.run_id == id)
         .ok_or_else(|| anyhow::anyhow!("history record {id:?} was not found"))?;
     if stdout
         || (!json_output
@@ -520,14 +490,14 @@ async fn print_history(
             && (!std::io::stdin().is_terminal() || !std::io::stdout().is_terminal()))
     {
         let mut output = tokio::io::stdout();
-        write_history_text(paths, target, &service, &record, &mut output).await?;
+        write_history_text(paths, &service, &record, &mut output).await?;
         return Ok(json!({}));
     }
     if json || (json_output && !path_only) {
-        let content = read_history_content(paths, target, &service, &record).await?;
+        let content = read_history_content(paths, &service, &record).await?;
         let document = HistoryJson {
             service: &service,
-            id: &record.id,
+            id: &record.run_id,
             current: record.current,
             persisted: record.persisted,
             raw_bytes: record.bytes,
@@ -583,7 +553,6 @@ struct HistoryPage {
 
 async fn write_history_text<W>(
     paths: &ServedPaths,
-    target: Target,
     service: &str,
     record: &HistoryRecord,
     output: &mut W,
@@ -593,7 +562,7 @@ where
 {
     let mut offset = 0_u64;
     while offset < record.bytes {
-        let page = history_page(paths, &target, service, &record.id, offset, record.bytes).await?;
+        let page = history_page(paths, service, &record.run_id, offset, record.bytes).await?;
         if !write_output(output, page.content.as_bytes()).await? {
             return Ok(());
         }
@@ -610,14 +579,13 @@ where
 
 async fn read_history_content(
     paths: &ServedPaths,
-    target: Target,
     service: &str,
     record: &HistoryRecord,
 ) -> Result<String> {
     let mut content = String::new();
     let mut offset = 0_u64;
     while offset < record.bytes {
-        let page = history_page(paths, &target, service, &record.id, offset, record.bytes).await?;
+        let page = history_page(paths, service, &record.run_id, offset, record.bytes).await?;
         content.push_str(&page.content);
         if page.eof {
             break;
@@ -632,7 +600,6 @@ async fn read_history_content(
 
 async fn history_page(
     paths: &ServedPaths,
-    target: &Target,
     service: &str,
     id: &str,
     offset: u64,
@@ -640,38 +607,17 @@ async fn history_page(
 ) -> Result<HistoryPage> {
     let remaining = snapshot_bytes.saturating_sub(offset);
     let limit = remaining.min(u64::from(DEFAULT_CHUNK_LIMIT)) as u32;
-    let response = client::request(
-        paths,
-        Request::HistoryChunk {
-            target: target.clone(),
-            id: id.to_owned(),
-            offset,
-            limit,
-        },
-    )
-    .await?;
-    let Response::HistoryChunk {
-        service: actual_service,
-        id: actual_id,
-        offset: actual_offset,
-        next_offset,
-        eof,
-        content,
-        ..
-    } = response
-    else {
-        bail!("unexpected manager response")
-    };
-    if actual_service != service || actual_id != id || actual_offset != offset {
+    let chunk = client::history_chunk(paths, service, id, offset, limit).await?;
+    if chunk.service != service || chunk.run_id != id || chunk.offset != offset {
         bail!("history response does not match the selected record")
     }
-    if next_offset > snapshot_bytes || next_offset < offset {
+    if chunk.next_offset > snapshot_bytes || chunk.next_offset < offset {
         bail!("history response contains an invalid offset")
     }
     Ok(HistoryPage {
-        next_offset,
-        eof,
-        content,
+        next_offset: chunk.next_offset,
+        eof: chunk.eof,
+        content: chunk.content,
     })
 }
 
@@ -739,16 +685,6 @@ async fn open_editor_or_exit(editor_command: &str, path: &Path) -> Result<()> {
         process::exit(code);
     }
     bail!("external editor terminated by signal")
-}
-
-fn format_state(state: &crate::protocol::ServiceState) -> &'static str {
-    match state {
-        crate::protocol::ServiceState::Starting => "starting",
-        crate::protocol::ServiceState::Running => "running",
-        crate::protocol::ServiceState::Restarting => "restarting",
-        crate::protocol::ServiceState::Stopped => "stopped",
-        crate::protocol::ServiceState::Failed => "failed",
-    }
 }
 
 #[cfg(test)]

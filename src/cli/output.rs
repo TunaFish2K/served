@@ -1,5 +1,5 @@
 //! Versioned CLI data transfer objects, independent of the manager wire format.
-use crate::protocol::{HistoryRecord, ServiceInfo};
+use crate::protocol::{HistoryRecord, Service as ProtocolService};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -46,21 +46,21 @@ pub(super) struct Service<'a> {
     state: &'static str,
     pid: Option<u32>,
     tty: bool,
-    restart: &'a str,
+    restart: &'static str,
     persist_logs: bool,
     attach_active: bool,
     output_tail: &'a str,
 }
-impl<'a> From<&'a ServiceInfo> for Service<'a> {
-    fn from(s: &'a ServiceInfo) -> Self {
+impl<'a> From<&'a ProtocolService> for Service<'a> {
+    fn from(s: &'a ProtocolService) -> Self {
         Self {
             name: &s.name,
             directory: &s.directory,
             config_file: &s.config_file,
-            state: super::format_state(&s.state),
+            state: s.state.as_str(),
             pid: s.pid,
             tty: s.tty,
-            restart: &s.restart,
+            restart: s.restart.as_str(),
             persist_logs: s.persist_logs,
             attach_active: s.attach_active,
             output_tail: &s.output_tail,
@@ -78,7 +78,7 @@ pub(super) struct Record<'a> {
 impl<'a> From<&'a HistoryRecord> for Record<'a> {
     fn from(r: &'a HistoryRecord) -> Self {
         Self {
-            id: &r.id,
+            id: &r.run_id,
             bytes: r.bytes,
             current: r.current,
             persisted: r.persisted,

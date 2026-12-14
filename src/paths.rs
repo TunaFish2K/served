@@ -42,6 +42,10 @@ impl ServedPaths {
         self.runtime_dir.join("served.sock")
     }
 
+    pub fn control_socket_path(&self) -> PathBuf {
+        self.runtime_dir.join("control.sock")
+    }
+
     pub fn manager_generation(&self) -> PathBuf {
         self.runtime_dir.join("manager.generation")
     }
@@ -86,6 +90,10 @@ mod tests {
         assert_eq!(
             paths.socket_path(),
             Path::new("/tmp/served-home/.local/state/served/runtime/served.sock")
+        );
+        assert_eq!(
+            paths.control_socket_path(),
+            Path::new("/tmp/served-home/.local/state/served/runtime/control.sock")
         );
         assert_eq!(
             paths.manager_generation(),

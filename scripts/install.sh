@@ -441,10 +441,33 @@ install_files() {
     served_docs_install
 }
 
+instance_uses_legacy_protocol() {
+    local unit="$1"
+    local instance_user
+    local instance_home
+
+    [[ "$unit" == served@*.service ]] || return 1
+    instance_user="${unit#served@}"
+    instance_user="${instance_user%.service}"
+    [[ -n "$instance_user" ]] || return 1
+    instance_home="$(getent passwd "$instance_user" | awk -F: 'NR == 1 { print $6; exit }' 2>/dev/null || true)"
+    [[ -n "$instance_home" && "$instance_home" = /* ]] || return 1
+    path_exists "$instance_home/.local/state/served/runtime/served.sock" &&
+        ! path_exists "$instance_home/.local/state/served/runtime/control.sock"
+}
+
 reload_active_instances() {
     local unit
     for unit in "${active_instances[@]}"; do
         [[ -n "$unit" ]] || continue
+        if instance_uses_legacy_protocol "$unit"; then
+            printf 'NOTICE: %s is running a pre-v1 protocol manager; performing a controlled one-time restart (managed services will restart once)\n' \
+                "$unit" >&2
+            if ! systemctl_root restart "$unit" || ! unit_active "$unit"; then
+                abort_install "${unit} failed after the protocol upgrade restart"
+            fi
+            continue
+        fi
         if systemctl_root reload "$unit" && unit_active "$unit"; then
             printf '%s manager handed off with runners preserved\n' "$unit"
             if instance_has_no_new_privs "$unit"; then

@@ -340,6 +340,12 @@ report_manager_failure() {
     done
 }
 
+instance_uses_legacy_protocol() {
+    local instance_home="$1"
+    path_exists "$instance_home/.local/state/served/runtime/served.sock" &&
+        ! path_exists "$instance_home/.local/state/served/runtime/control.sock"
+}
+
 handoff_instance() {
     local instance_user="$1"
     local instance_home="$2"
@@ -350,12 +356,26 @@ handoff_instance() {
     wait_for_manager "$instance_user" "$instance_home" "$instance_label"
 }
 
+restart_instance() {
+    local instance_user="$1"
+    local instance_home="$2"
+    local instance_label="$3"
+
+    root_cmd launchctl kickstart -k "system/$instance_label"
+    wait_for_manager "$instance_user" "$instance_home" "$instance_label"
+}
+
 reload_target_plist() {
     target_reloaded=1
     root_cmd launchctl disable "system/$label"
     disable_keepalive
-    root_cmd -u "$user_name" env HOME="$user_home" \
-        "$binary_target" daemon --relinquish >/dev/null
+    if instance_uses_legacy_protocol "$user_home"; then
+        printf 'NOTICE: %s is running a pre-v1 protocol manager; performing a controlled one-time restart (managed services will restart once)\n' \
+            "$label" >&2
+    else
+        root_cmd -u "$user_name" env HOME="$user_home" \
+            "$binary_target" daemon --relinquish >/dev/null
+    fi
     root_cmd launchctl bootout "system/$label"
     enable_keepalive
     root_cmd launchctl enable "system/$label"
@@ -452,8 +472,15 @@ activate_or_upgrade() {
             if [[ "$instance_label" == "$label" && "$plist_changed" -eq 1 ]]; then
                 continue
             fi
-            handoff_instance \
-                "${active_users[$index]}" "${active_homes[$index]}" "$instance_label" || return 1
+            if instance_uses_legacy_protocol "${active_homes[$index]}"; then
+                printf 'NOTICE: %s is running a pre-v1 protocol manager; performing a controlled one-time restart (managed services will restart once)\n' \
+                    "$instance_label" >&2
+                restart_instance \
+                    "${active_users[$index]}" "${active_homes[$index]}" "$instance_label" || return 1
+            else
+                handoff_instance \
+                    "${active_users[$index]}" "${active_homes[$index]}" "$instance_label" || return 1
+            fi
         done
     fi
 

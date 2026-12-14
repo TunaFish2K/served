@@ -173,9 +173,7 @@ manager 存活期间重建故障 runner 保留已知停止意图。manager 和 r
 恢复该意图。不引入永久停止文件。正常 shutdown 后完整启动 manager 或主机重启时，
 所有已启用服务都会自动启动。
 
-公共 manager 协议使用 v12。runner 协议保持 additive v1，通过可缺省能力字段区分支持情况。
-旧 runner 不支持新操作时返回迁移提示，不能自动替换或退回完整关闭请求。
-需 disable 后重新 enable；提示该操作丢失内存历史、保留磁盘日志。
+公共 manager 协议使用 NDJSON v1（详见 `docs/PROTOCOL.md`），私有控制面使用 `control.sock`，内部 runner 协议使用 v2。从旧版二进制 framed 协议（`<= v0.18.0`）升级时不做跨大版本热升级，通过安装器执行一次受控重启。
 
 ### `served restart [name]`
 
@@ -200,9 +198,8 @@ manager 存活期间重建故障 runner 保留已知停止意图。manager 和 r
 会话只读：在快照后转发 stdout 和 stderr raw 字节，忽略输入，并允许多个观察者。两种
 会话中的 `Ctrl+C` 都只执行 detach，不会转发给服务。detach 不会停止或禁用服务。
 
-对于 TTY 服务，客户端立即发送终端尺寸，并约每 250ms 轮询尺寸变化。`syncRowsCols` 为
-`true` 时，运行器通过管理器控制 IPC 将尺寸应用到活动 PTY。尺寸控制连接失败可以恢复，
-不会终止 raw attach；`syncRowsCols: false` 会让有效的尺寸请求不产生作用。
+对于 TTY 服务，客户端在 `attach` 请求中传入初始终端尺寸，并约每 250ms 轮询尺寸变化，在同一连接上发送 `attach_resize` 事件。`syncRowsCols` 为
+`true` 时，运行器将尺寸应用到活动 PTY；`syncRowsCols: false` 会静默忽略尺寸请求。
 
 运行器在每个服务内维护最近 60 秒的失败窗口。至少 3 次非成功退出或 worker 启动、运行
 错误会触发近期崩溃循环状态。手动 stop 和 restart 控制路径不计为失败。
@@ -248,9 +245,8 @@ attach-unavailable 响应。交互式 CLI attach 会警告，并在当前记录�
   字节。它不是终端状态回放，也不会发送给服务。
 - Attach 中的 `Ctrl+C` 执行 detach，不会发送给服务。
 - 服务管理 TUI 中、非 attach 会话里的 `Ctrl+C` 退出 TUI 客户端，不停止受管服务。
-- 管理器 IPC 协议有版本号。Attach 尺寸控制使用当前协议，不与 raw PTY 流共享 frame。
-- 协议版本 5 增加结构化 attach-unavailable 响应，包括服务名、近期失败次数、窗口长度
-  和可选的持久化 `latest.log` 路径。
+- 管理器公共 IPC 采用 NDJSON v1 协议（`served.sock`），包含版本握手、结构化错误码、`watch` 实时事件流和单连接双向 Base64 `attach`（内联 `attach_resize` / `attach_detach`）。
+- 崩溃循环 attach 失败返回结构化错误码 `attach_crash_loop`，`details` 中包含服务名、近期失败次数、窗口长度和可选的持久化 `latest.log` 路径。
 
 ## 输出历史
 
@@ -302,8 +298,8 @@ attach-unavailable 响应。交互式 CLI attach 会警告，并在当前记录�
   作为工作目录，设置 `NoNewPrivileges=no`。它不依赖 system manager 的 `%h` 展开，并在 `multi-user.target` 启用。
 - 可选 LaunchDaemon 使用 `UserName` 和安装用户 home，不设置 `GroupName`。它由 system
   launchd 托管，不依赖用户登录会话，并设置 `AbandonProcessGroup` 保留独立 runner。
-- TUI 和命令通过 `$HOME/.local/state/served/runtime/served.sock` 通信。
-- socket 只允许该用户访问。
+- TUI 和公共客户端通过 `$HOME/.local/state/served/runtime/served.sock`（NDJSON v1）通信，守护进程控制操作（`shutdown`、`handoff`、`relinquish`）通过独立的 `$HOME/.local/state/served/runtime/control.sock` 通信。
+- 两个 socket 均仅允许当前用户访问（`0600`）。
 - 所有受管服务使用与管理器相同的用户身份。Linux 下默认通过 `noNewPrivileges`（默认 `true`）限制单个服务获取新权限；需要 `sudo`、setuid 工具或文件 capabilities 的服务可显式设为 `false`。
 - 不提供 root 模式、提权、容器隔离、namespace 策略、资源限制、依赖图或健康检查协议。
 - 每个受管服务拥有独立运行器。manager 崩溃或被守护程序重启时，接管机制会保留 runner
@@ -481,7 +477,7 @@ attach-unavailable 响应。交互式 CLI attach 会警告，并在当前记录�
 47. 目录软链接和文件软链接均能恢复；配置中的 `cwd` 在 restart、崩溃接管、handoff 和正常启动后
     生效。配置未变化时接管保持 PID。无效重启不得停止旧进程。
 48. 多个已启用服务可共用工作目录。按目录操作遇到多个候选时拒绝执行并列出名称；按名称操作只影响指定服务。
-49. manager 协议为 v12，CLI JSON schema 为 v3，runner wire 保持 v1。
+49. 公共 manager 协议为 NDJSON v1（`served.sock`，支持 `watch` 实时合并推送与单连接 Base64 `attach`），私有控制协议分离至 `control.sock`，CLI JSON schema 为 v3，内部 runner 协议为 v2。
 
 50. PTY 和 pipe 服务支持 start/stop；重复操作成功，运行中 start 不读取配置，停止后 start
     校验新配置，失败保持停止。保留注册、runner、历史，stop 断开 attach，restart 可解除停止。
@@ -489,7 +485,7 @@ attach-unavailable 响应。交互式 CLI attach 会警告，并在当前记录�
     shutdown 后启动恢复所有已启用服务。活跃 manager 重建停止 runner 时不得启动进程。
 52. stop 取消自动重启退避；快速退出、连续 stop/start 和输出背压不得导致通道错误或旧
     事件污染。停止失败保留控制能力并返回错误。
-53. 新命令遇到旧 runner 返回迁移提示，保留 PID、注册和历史，不发送旧 Stop 等变更请求。
+53. `served.sock` 拒绝私有控制面操作（返回 `unknown_op`），且跨大版本安装升级自动检测缺少 `control.sock` 的旧协议实例并执行一次受控重启。
 54. CLI 支持名称或目录，不接受 -f；TUI 支持 s/x 及结果提示，窄终端通过动作菜单和帮助访问全部操作。
 
 ## 手册与 AI 使用文档

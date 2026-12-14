@@ -115,6 +115,7 @@ manager。
   并查看它为什么重启”。升级 served 后重新复制。
 - [Operating served](docs/OPERATIONS.md)：systemd、launchd、多用户、升级与运行时细节。
 - [CLI contract](docs/CLI-INTERFACE.md)：供脚本使用的 JSON 输出与退出码。
+- [对外协议规范](docs/PROTOCOL.md)：`served.sock` 公共 NDJSON v1 协议，面向自研客户端、面板与 SDK。
 - [Developing served](docs/DEVELOPMENT.md)：构建、测试与发布。
 
 ## 许可证

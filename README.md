@@ -121,6 +121,8 @@ stay in place.
 - [Operating served](docs/OPERATIONS.md): systemd, launchd, multiple users, upgrades, and runtime
   internals.
 - [CLI contract](docs/CLI-INTERFACE.md): JSON output and exit codes for scripts.
+- [External protocol](docs/PROTOCOL.md): public NDJSON v1 socket protocol (`served.sock`) for custom
+  clients, dashboards, and SDKs.
 - [Developing served](docs/DEVELOPMENT.md): building, testing, and releasing.
 
 ## License

@@ -370,19 +370,12 @@ impl Manager {
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    fn services(&self) -> Vec<served::protocol::ServiceInfo> {
+    fn services(&self) -> Vec<served::protocol::Service> {
         let paths = served::paths::ServedPaths::from_home(&self.home);
-        let response = tokio::runtime::Runtime::new()
+        tokio::runtime::Runtime::new()
             .unwrap()
-            .block_on(served::client::request(
-                &paths,
-                served::protocol::Request::List,
-            ))
-            .unwrap();
-        match response {
-            served::protocol::Response::Services { services } => services,
-            _ => panic!("list response"),
-        }
+            .block_on(served::client::list(&paths))
+            .unwrap()
     }
     fn pid(&self) -> u32 {
         let deadline = Instant::now() + Duration::from_secs(5);

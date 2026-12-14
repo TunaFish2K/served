@@ -136,11 +136,6 @@ An invalid configuration or directory leaves the old process running.
 Renaming a service requires disable, configuration edit, and enable.
 Restart also starts a stopped service.
 There is no separate service-level reload command.
-.Pp
-Start and stop require a runner with support for these operations.
-An older runner retained during an upgrade returns an error and is left unchanged.
-Disable it, then enable it again.
-This recreation discards in-memory history; persistent logs remain.
 .It Cm attach
 Connect directly without opening the management TUI.
 PTY services allow one interactive writer; pipe services allow multiple read-only observers.

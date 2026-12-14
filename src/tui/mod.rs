@@ -5,11 +5,11 @@ use std::{
 };
 
 use crate::{
-    attach::{attach_session, crash_warning},
+    attach::{attach_session, crash_warning, current_terminal_size},
     client, editor,
     logs::DEFAULT_CHUNK_LIMIT,
     paths::ServedPaths,
-    protocol::{Request, Response, Target},
+    protocol::{Service, WatchEvent},
 };
 use anyhow::{Context, Result, bail};
 use crossterm::{
@@ -22,6 +22,7 @@ use crossterm::{
     },
 };
 use ratatui::{Terminal, backend::CrosstermBackend};
+use tokio::sync::mpsc;
 
 pub(crate) mod config_form;
 mod model;
@@ -35,9 +36,115 @@ use model::{Notice, Tone};
 use view::{draw_history_content, draw_history_list, draw_main, draw_reader};
 
 #[cfg(test)]
-use crate::protocol::{ServiceInfo, ServiceState};
+use crate::protocol::ServiceState;
 #[cfg(test)]
 use view::history_position;
+
+enum WatchMessage {
+    Snapshot(Vec<Service>),
+    Event(WatchEvent),
+    Unavailable(String),
+}
+
+struct WatchGuard(tokio::task::JoinHandle<()>);
+
+impl Drop for WatchGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn spawn_watch(paths: &ServedPaths) -> (WatchGuard, mpsc::Receiver<WatchMessage>) {
+    let paths = paths.clone();
+    let (sender, receiver) = mpsc::channel(64);
+    let task = tokio::spawn(async move {
+        loop {
+            let connect = tokio::time::timeout(Duration::from_secs(2), client::watch(&paths)).await;
+            let (services, mut stream) = match connect {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(error)) => {
+                    if sender
+                        .send(WatchMessage::Unavailable(error.to_string()))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    continue;
+                }
+                Err(_) => {
+                    if sender
+                        .send(WatchMessage::Unavailable(
+                            "manager did not respond within two seconds".to_owned(),
+                        ))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    continue;
+                }
+            };
+            if sender.send(WatchMessage::Snapshot(services)).await.is_err() {
+                return;
+            }
+            loop {
+                match stream.next_event().await {
+                    Ok(Some(event)) => {
+                        let closing = matches!(event, WatchEvent::ManagerClosing { .. });
+                        if sender.send(WatchMessage::Event(event)).await.is_err() {
+                            return;
+                        }
+                        if closing {
+                            break;
+                        }
+                    }
+                    Ok(None) => {
+                        if sender
+                            .send(WatchMessage::Unavailable(
+                                "manager watch stream closed; reconnecting".to_owned(),
+                            ))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        break;
+                    }
+                    Err(error) => {
+                        if sender
+                            .send(WatchMessage::Unavailable(error.to_string()))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    });
+    (WatchGuard(task), receiver)
+}
+
+fn drain_watch(ui: &mut MainUi, receiver: &mut mpsc::Receiver<WatchMessage>) -> bool {
+    let mut updated = false;
+    while let Ok(message) = receiver.try_recv() {
+        updated = true;
+        match message {
+            WatchMessage::Snapshot(services) => ui.complete_refresh(Ok(services)),
+            WatchMessage::Event(event) => ui.apply_watch_event(event),
+            WatchMessage::Unavailable(error) => {
+                ui.complete_refresh(Err(anyhow::anyhow!("{error}")))
+            }
+        }
+    }
+    updated
+}
 
 pub async fn run(paths: ServedPaths) -> Result<()> {
     let backend = CrosstermBackend::new(stdout());
@@ -58,13 +165,18 @@ async fn run_loop(
         initial_loading: true,
         ..MainUi::default()
     };
-    const REFRESH_INTERVAL: Duration = Duration::from_millis(250);
-    let mut refresh = Some(spawn_refresh(&paths));
-    let mut next_refresh = Instant::now() + REFRESH_INTERVAL;
+    let (_watch_guard, mut watch_rx) = spawn_watch(&paths);
     // Give a responsive manager a moment so the first frame already shows the list.
-    wait_for_input(Duration::from_millis(150), refresh.as_ref(), |timeout| {
-        event::poll(timeout).context("poll terminal event")
-    })?;
+    let initial_deadline = Instant::now() + Duration::from_millis(150);
+    while Instant::now() < initial_deadline {
+        if drain_watch(&mut ui, &mut watch_rx) {
+            break;
+        }
+        let remaining = initial_deadline.saturating_duration_since(Instant::now());
+        if event::poll(remaining.min(Duration::from_millis(16))).context("poll terminal event")? {
+            break;
+        }
+    }
     let mut crash_prompt: Option<CrashLogPrompt> = None;
     let mut pending_action: Option<PendingLifecycleAction> = None;
     let mut exit_when_idle = false;
@@ -93,22 +205,7 @@ async fn run_loop(
             }
             exit_when_idle = false;
         }
-        if refresh
-            .as_ref()
-            .is_some_and(tokio::task::JoinHandle::is_finished)
-        {
-            let result = refresh
-                .take()
-                .expect("finished refresh")
-                .await
-                .map_err(|error| anyhow::anyhow!("refresh failed: {error}"))
-                .and_then(|result| result);
-            ui.complete_refresh(result);
-        }
-        if pending_action.is_none() && refresh.is_none() && Instant::now() >= next_refresh {
-            refresh = Some(spawn_refresh(&paths));
-            next_refresh = Instant::now() + REFRESH_INTERVAL;
-        }
+        drain_watch(&mut ui, &mut watch_rx);
         let progress = pending_action
             .as_ref()
             .map(|action| action.progress_notice(exit_when_idle))
@@ -122,14 +219,7 @@ async fn run_loop(
                 draw_main(frame, &mut ui, &progress);
             }
         })?;
-        let wait = if refresh.is_none() && pending_action.is_none() {
-            next_refresh.saturating_duration_since(Instant::now())
-        } else {
-            REFRESH_INTERVAL
-        };
-        if !wait_for_input(wait, refresh.as_ref(), |timeout| {
-            event::poll(timeout).context("poll terminal event")
-        })? {
+        if !event::poll(Duration::from_millis(32)).context("poll terminal event")? {
             continue;
         }
         let Event::Key(key) = event::read().context("read terminal event")? else {
@@ -194,16 +284,18 @@ async fn run_loop(
             Intent::Act(action, name) => {
                 if let Some(lifecycle) = action.lifecycle() {
                     ui.notice = None;
-                    if let Some(refresh) = refresh.take() {
-                        refresh.abort();
-                    }
                     pending_action = Some(start_lifecycle_action(&paths, lifecycle, name));
                     continue;
                 }
                 match action {
                     ServiceAction::Attach => {
-                        let result = match client::attach(&paths, name.clone()).await {
-                            Ok(session) => attach_in_tui(terminal, &paths, name, session).await,
+                        let initial_size = current_terminal_size();
+                        let (cols, rows) = match initial_size {
+                            Some((c, r)) => (Some(c), Some(r)),
+                            None => (None, None),
+                        };
+                        let result = match client::attach(&paths, &name, cols, rows).await {
+                            Ok(session) => attach_in_tui(terminal, session, initial_size).await,
                             Err(error) => Err(error),
                         };
                         if let Err(error) = result {
@@ -245,9 +337,6 @@ async fn run_loop(
                                     scroll: 0,
                                 };
                             }
-                            if let Some(task) = refresh.take() {
-                                task.abort();
-                            }
                             let result = config_form::edit_in_terminal(
                                 terminal,
                                 &paths,
@@ -275,18 +364,7 @@ async fn run_loop(
     }
 }
 
-fn spawn_refresh(paths: &ServedPaths) -> tokio::task::JoinHandle<Result<Response>> {
-    let paths = paths.clone();
-    tokio::spawn(async move {
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            client::request(&paths, Request::List),
-        )
-        .await
-        .context("manager did not respond within two seconds")?
-    })
-}
-
+#[cfg(test)]
 /// Waits up to `timeout` for terminal input. While `refresh` is in flight, polls in short
 /// slices and returns `false` as soon as it finishes, so its result is drawn without delay.
 fn wait_for_input<T>(
@@ -315,23 +393,15 @@ fn start_lifecycle_action(
     action: LifecycleAction,
     name: String,
 ) -> PendingLifecycleAction {
-    let request = match action {
-        LifecycleAction::Start => Request::Start {
-            target: Target::Name(name.clone()),
-        },
-        LifecycleAction::Stop => Request::Stop {
-            target: Target::Name(name.clone()),
-        },
-        LifecycleAction::Disable => Request::Disable {
-            target: Target::Name(name.clone()),
-        },
-        LifecycleAction::Restart => Request::Restart {
-            target: Target::Name(name.clone()),
-        },
-    };
     let paths = paths.clone();
+    let target = name.clone();
     PendingLifecycleAction::spawn(action, name, async move {
-        client::expect_ok(&paths, request).await
+        match action {
+            LifecycleAction::Start => client::start(&paths, &target).await.map(|_| ()),
+            LifecycleAction::Stop => client::stop(&paths, &target).await.map(|_| ()),
+            LifecycleAction::Disable => client::disable(&paths, &target).await,
+            LifecycleAction::Restart => client::restart(&paths, &target).await.map(|_| ()),
+        }
     })
 }
 
@@ -340,16 +410,7 @@ async fn history_in_tui(
     paths: &ServedPaths,
     name: &str,
 ) -> Result<()> {
-    let response = client::request(
-        paths,
-        Request::HistoryList {
-            target: Target::Name(name.to_owned()),
-        },
-    )
-    .await?;
-    let Response::HistoryList { records, .. } = response else {
-        bail!("unexpected manager response")
-    };
+    let (_, records) = client::history_list(paths, name).await?;
     let mut selected = 0_usize;
     let mut view = None;
     let mut help: Option<Reader> = None;
@@ -477,7 +538,7 @@ async fn history_in_tui(
             }
             KeyCode::Enter => {
                 if let Some(record) = records.get(selected) {
-                    let mut history_view = HistoryView::new(record.id.clone());
+                    let mut history_view = HistoryView::new(record.run_id.clone());
                     match load_history_chunk(paths, name, &mut history_view).await {
                         Ok(()) => view = Some(history_view),
                         Err(error) => {
@@ -507,33 +568,15 @@ async fn load_history_chunk(paths: &ServedPaths, name: &str, view: &mut HistoryV
     if view.eof {
         return Ok(());
     }
-    let response = client::request(
-        paths,
-        Request::HistoryChunk {
-            target: Target::Name(name.to_owned()),
-            id: view.id.clone(),
-            offset: view.offset,
-            limit: DEFAULT_CHUNK_LIMIT,
-        },
-    )
-    .await?;
-    let Response::HistoryChunk {
-        next_offset,
-        total_lines,
-        eof,
-        content,
-        ..
-    } = response
-    else {
-        bail!("unexpected manager response")
-    };
-    if next_offset <= view.offset && !eof {
+    let chunk =
+        client::history_chunk(paths, name, &view.id, view.offset, DEFAULT_CHUNK_LIMIT).await?;
+    if chunk.next_offset <= view.offset && !chunk.eof {
         bail!("history reader made no progress")
     }
-    view.content.push_str(&content);
-    view.offset = next_offset;
-    view.total_lines = total_lines;
-    view.eof = eof;
+    view.content.push_str(&chunk.content);
+    view.offset = chunk.next_offset;
+    view.total_lines = chunk.total_lines;
+    view.eof = chunk.eof;
     clamp_history_scroll(view);
     Ok(())
 }
@@ -548,12 +591,11 @@ fn clamp_history_scroll(view: &mut HistoryView) {
 
 async fn attach_in_tui(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
-    paths: &ServedPaths,
-    name: String,
     session: client::AttachSession,
+    initial_size: Option<(u16, u16)>,
 ) -> Result<()> {
     clear_attach_screen(terminal)?;
-    let attach_result = attach_session(paths, name, session, true, true, false).await;
+    let attach_result = attach_session(session, true, true, false, initial_size).await;
     let restore_result = clear_attach_screen(terminal);
     if let Err(error) = attach_result {
         restore_result?;
@@ -604,15 +646,15 @@ mod tests {
     use super::*;
     use ratatui::{Terminal, backend::TestBackend};
 
-    fn service_info(tty: bool) -> ServiceInfo {
-        ServiceInfo {
+    fn service_info(tty: bool) -> Service {
+        Service {
             config_file: Some("/tmp/api/.served.json5".into()),
             name: "api".to_owned(),
             directory: "/tmp/api".to_owned(),
             state: ServiceState::Running,
             pid: Some(42),
             tty,
-            restart: "never".to_owned(),
+            restart: crate::config::RestartPolicy::Never,
             persist_logs: false,
             attach_active: false,
             output_tail: "ready".to_owned(),
@@ -1123,7 +1165,7 @@ mod tests {
             for key in [KeyCode::Esc, KeyCode::Char('q')] {
                 assert_eq!(ui.key(key, false, 3), Intent::Quit);
             }
-            ui.complete_refresh(Ok(Response::Services { services: vec![] }));
+            ui.complete_refresh(Ok(vec![]));
             assert!(!ui.initial_loading);
             terminal
                 .draw(|frame| draw_main(frame, &mut ui, ""))
@@ -1142,7 +1184,6 @@ mod tests {
             );
         }
         for result in [
-            Ok(Response::Ok),
             Err(anyhow::anyhow!("connection refused")),
             Err(anyhow::anyhow!(
                 "manager did not respond within two seconds"
@@ -1161,9 +1202,7 @@ mod tests {
                 .draw(|frame| draw_main(frame, &mut ui, ""))
                 .unwrap();
             assert!(buffer_text(&terminal).contains("Manager unavailable. Retrying"));
-            ui.complete_refresh(Ok(Response::Services {
-                services: vec![service_info(false)],
-            }));
+            ui.complete_refresh(Ok(vec![service_info(false)]));
             assert!(!ui.initial_loading);
             assert!(ui.unavailable.is_none());
             terminal
@@ -1178,9 +1217,7 @@ mod tests {
             initial_loading: true,
             ..MainUi::default()
         };
-        ui.complete_refresh(Ok(Response::Services {
-            services: vec![service_info(false)],
-        }));
+        ui.complete_refresh(Ok(vec![service_info(false)]));
         assert!(!ui.initial_loading);
         assert_eq!(ui.services.len(), 1);
     }
@@ -1435,7 +1472,7 @@ mod tests {
             assert!(buffer_text(&terminal).contains("enter/y open log   n/esc cancel"));
             export_page(&terminal, "crash");
             let records = vec![crate::protocol::HistoryRecord {
-                id: "latest".into(),
+                run_id: "latest".into(),
                 bytes: 123,
                 current: true,
                 persisted: true,
@@ -1816,7 +1853,7 @@ mod tests {
             }
             let records = (0..2)
                 .map(|i| crate::protocol::HistoryRecord {
-                    id: format!("record-{i}"),
+                    run_id: format!("record-{i}"),
                     bytes: 123,
                     current: false,
                     persisted: true,
@@ -2021,7 +2058,7 @@ mod tests {
         }
     }
 
-    fn named_service(name: &str, directory: &str, state: ServiceState) -> ServiceInfo {
+    fn named_service(name: &str, directory: &str, state: ServiceState) -> Service {
         let mut service = service_info(false);
         service.name = name.to_owned();
         service.directory = directory.to_owned();

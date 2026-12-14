@@ -7,20 +7,24 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
+use serde_json::{Value, json};
 use tokio::{sync::mpsc, task::JoinHandle, time::sleep};
 use tracing::{info, warn};
 
 use crate::{
     config::{LoadedService, ServiceSource, load_source},
+    control_protocol::{self, ControlOp},
+    ipc::{HandoffStream, into_handoff, receive_json, send_json},
     paths::ServedPaths,
     process,
     protocol::{
-        HandoffStream, HistoryRecord, Request, Response, ServiceInfo,
-        ServiceState as PublicServiceState, Target, into_handoff, receive_json, send_json,
+        EnableKind, HistoryChunkData, HistoryRecord, ProtocolError, RequestOp, Service,
+        ServiceState,
     },
     runner_protocol::{
-        LaunchSpec, RunnerMetadata, RunnerRequest, RunnerResponse, RunnerServiceState, RunnerStatus,
+        LaunchSpec, RunnerErrorCode, RunnerMetadata, RunnerRequest, RunnerResponse,
+        RunnerServiceState, RunnerStatus,
     },
 };
 
@@ -36,23 +40,21 @@ pub enum DaemonExit {
 
 mod daemon;
 mod reaper;
+mod watch_hub;
 mod watcher;
 
 pub use daemon::run_daemon;
 
-struct AttachSetup {
-    token: String,
-    runner_stream: HandoffStream,
-}
+use watch_hub::{WatchHub, WatchSubscription};
+use watcher::RunnerUpdate;
 
-#[derive(Debug)]
-enum PrepareAttachError {
-    Message(String),
-    CrashLoop {
-        name: String,
-        recent_failures: u32,
-        latest_log: Option<String>,
-    },
+struct AttachSetup {
+    service: String,
+    tty: bool,
+    writable: bool,
+    token: String,
+    runner_socket: PathBuf,
+    runner_stream: HandoffStream,
 }
 
 fn read_enabled_source(path: &Path) -> Result<ServiceSource, String> {
@@ -95,21 +97,42 @@ struct ManagedService {
     watcher: JoinHandle<()>,
 }
 
+impl ManagedService {
+    fn to_public(&self) -> Service {
+        Service {
+            name: self.definition.config.name.clone(),
+            directory: self.definition.directory.display().to_string(),
+            config_file: self
+                .definition
+                .config_file
+                .as_ref()
+                .map(|path| path.display().to_string()),
+            state: public_service_state(self.status.state),
+            pid: self.status.pid,
+            tty: self.definition.config.tty,
+            restart: self.status.restart,
+            persist_logs: self.status.persist_logs,
+            attach_active: self.status.attach_active,
+            output_tail: self.status.output_tail.clone(),
+        }
+    }
+}
+
 struct ManagerState {
     paths: ServedPaths,
     base_environment: std::collections::BTreeMap<String, String>,
     services: HashMap<String, ManagedService>,
     runner_updates: mpsc::Sender<RunnerUpdate>,
     next_watcher_generation: u64,
+    watch_hub: WatchHub,
 }
-
-use watcher::RunnerUpdate;
 
 impl ManagerState {
     fn new(
         paths: ServedPaths,
         base_environment: std::collections::BTreeMap<String, String>,
         runner_updates: mpsc::Sender<RunnerUpdate>,
+        watch_hub: WatchHub,
     ) -> Self {
         Self {
             paths,
@@ -117,7 +140,14 @@ impl ManagerState {
             services: HashMap::new(),
             runner_updates,
             next_watcher_generation: 1,
+            watch_hub,
         }
+    }
+
+    fn subscribe_watch(&self) -> (Vec<Service>, WatchSubscription) {
+        let subscription = self.watch_hub.subscribe();
+        let services = self.list_services();
+        (services, subscription)
     }
 
     async fn restore_services(&mut self) {
@@ -147,7 +177,7 @@ impl ManagerState {
                     if self.services.contains_key(&name) {
                         warn!(service = %name, "ignoring duplicate enabled service");
                     } else if let Err(error) = self.ensure_service(service).await {
-                        warn!(service = %name, %error, "cannot restore enabled service");
+                        warn!(service = %name, error = %error.message, "cannot restore enabled service");
                     }
                 }
                 Ok(service) => warn!(
@@ -204,7 +234,7 @@ impl ManagerState {
         name: &str,
         source: &ServiceSource,
     ) -> Result<LoadedService, String> {
-        validate_target_name(name)?;
+        validate_target_name(name).map_err(|error| error.message)?;
         if let Ok(status) = self
             .fetch_runner_status(&self.paths.runner_socket(name), name)
             .await
@@ -226,13 +256,13 @@ impl ManagerState {
         load_source(source, &self.base_environment).map_err(|error| error.to_string())
     }
 
-    async fn ensure_service(&mut self, service: LoadedService) -> Result<(), String> {
+    async fn ensure_service(&mut self, service: LoadedService) -> Result<Service, ProtocolError> {
         let name = service.config.name.clone();
         validate_target_name(&name)?;
         let runner_socket = self.ensure_runner_socket(&name).await?;
         let status = self.fetch_runner_status(&runner_socket, &name).await?;
         if status.manually_stopped {
-            return self.track_service(service, runner_socket, status);
+            return Ok(self.track_service(service, runner_socket, status));
         }
         let preserve_stop = self
             .services
@@ -253,7 +283,7 @@ impl ManagerState {
         };
         self.runner_ok(&runner_socket, &name, request).await?;
         let status = self.fetch_runner_status(&runner_socket, &name).await?;
-        self.track_service(service, runner_socket, status)
+        Ok(self.track_service(service, runner_socket, status))
     }
 
     async fn runner_ok(
@@ -261,13 +291,16 @@ impl ManagerState {
         socket: &Path,
         name: &str,
         request: RunnerRequest,
-    ) -> Result<(), String> {
+    ) -> Result<(), ProtocolError> {
         match crate::runner_protocol::request(socket, name, request)
             .await
-            .map_err(|error| error.to_string())?
+            .map_err(|error| ProtocolError::runner_unavailable(name, error.message))?
         {
             RunnerResponse::Ok => Ok(()),
-            response => Err(format!("unexpected runner response: {response:?}")),
+            response => Err(ProtocolError::runner_unavailable(
+                name,
+                format!("unexpected runner response: {response:?}"),
+            )),
         }
     }
 
@@ -276,7 +309,7 @@ impl ManagerState {
         service: LoadedService,
         runner_socket: PathBuf,
         status: RunnerStatus,
-    ) -> Result<(), String> {
+    ) -> Service {
         let name = service.config.name.clone();
         let watcher_generation = self.next_watcher_generation;
         self.next_watcher_generation = self.next_watcher_generation.wrapping_add(1).max(1);
@@ -286,30 +319,36 @@ impl ManagerState {
             watcher_generation,
             self.runner_updates.clone(),
         );
-        if let Some(previous) = self.services.insert(
-            name,
-            ManagedService {
-                definition: service,
-                runner_socket,
-                status,
-                watcher_generation,
-                watcher,
-            },
-        ) {
+        let managed = ManagedService {
+            definition: service,
+            runner_socket,
+            status,
+            watcher_generation,
+            watcher,
+        };
+        let snapshot = managed.to_public();
+        if let Some(previous) = self.services.insert(name, managed) {
             previous.watcher.abort();
         }
-        Ok(())
+        self.watch_hub.publish_updated(snapshot.clone());
+        snapshot
     }
 
-    async fn ensure_runner_socket(&self, name: &str) -> Result<PathBuf, String> {
+    async fn ensure_runner_socket(&self, name: &str) -> Result<PathBuf, ProtocolError> {
         let runner_dir = self.paths.runner_dir(name);
         fs::create_dir_all(&runner_dir).map_err(|error| {
-            format!("create runner directory {}: {error}", runner_dir.display())
+            ProtocolError::runner_unavailable(
+                name,
+                format!("create runner directory {}: {error}", runner_dir.display()),
+            )
         })?;
         fs::set_permissions(&runner_dir, fs::Permissions::from_mode(0o700)).map_err(|error| {
-            format!(
-                "restrict runner directory {}: {error}",
-                runner_dir.display()
+            ProtocolError::runner_unavailable(
+                name,
+                format!(
+                    "restrict runner directory {}: {error}",
+                    runner_dir.display()
+                ),
             )
         })?;
         let socket = self.paths.runner_socket(name);
@@ -319,12 +358,16 @@ impl ManagerState {
         }
 
         if runner_identity_alive(&self.paths.runner_metadata(name)) {
-            return Err(format!(
-                "runner for service {name:?} is alive but its control socket is unavailable"
+            return Err(ProtocolError::runner_unavailable(
+                name,
+                format!(
+                    "runner for service {name:?} is alive but its control socket is unavailable"
+                ),
             ));
         }
         remove_stale_runner_files(&self.paths, name);
-        let binary = std::env::current_exe().map_err(|error| error.to_string())?;
+        let binary = std::env::current_exe()
+            .map_err(|error| ProtocolError::internal_error(error.to_string()))?;
         let mut child = tokio::process::Command::new(binary)
             .arg("runner")
             .arg("--name")
@@ -335,7 +378,12 @@ impl ManagerState {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|error| format!("spawn runner for {name:?}: {error}"))?;
+            .map_err(|error| {
+                ProtocolError::runner_unavailable(
+                    name,
+                    format!("spawn runner for {name:?}: {error}"),
+                )
+            })?;
         tokio::spawn(async move {
             let _ = child.wait().await;
         });
@@ -346,110 +394,138 @@ impl ManagerState {
             }
             sleep(RUNNER_START_DELAY).await;
         }
-        Err(format!("runner for service {name:?} did not become ready"))
+        Err(ProtocolError::runner_unavailable(
+            name,
+            format!("runner for service {name:?} did not become ready"),
+        ))
     }
 
-    async fn fetch_runner_status(&self, socket: &Path, name: &str) -> Result<RunnerStatus, String> {
+    async fn fetch_runner_status(
+        &self,
+        socket: &Path,
+        name: &str,
+    ) -> Result<RunnerStatus, ProtocolError> {
         match crate::runner_protocol::request(socket, name, RunnerRequest::Status)
             .await
-            .map_err(|error| error.to_string())?
+            .map_err(|error| ProtocolError::runner_unavailable(name, error.message))?
         {
             RunnerResponse::Status { status } => Ok(status),
-            response => Err(format!("unexpected runner status response: {response:?}")),
+            response => Err(ProtocolError::runner_unavailable(
+                name,
+                format!("unexpected runner status response: {response:?}"),
+            )),
         }
     }
 
-    async fn handle_request(&mut self, request: Request) -> std::result::Result<Response, String> {
-        match request {
-            Request::Hello { .. } => Err("handshake must be the first protocol message".to_owned()),
-            Request::List => Ok(Response::Services {
-                services: self.list_services(),
-            }),
-            Request::Enable { directory, file } => {
-                self.enable(PathBuf::from(directory), file.map(PathBuf::from))
-                    .await
+    async fn handle_request(&mut self, op: RequestOp) -> Result<Value, ProtocolError> {
+        match op {
+            RequestOp::List => Ok(json!({ "services": self.list_services() })),
+            RequestOp::Get { name } => {
+                let service = self.get_service(&name)?;
+                Ok(json!({ "service": service }))
             }
-            Request::Disable { target } => self.disable(target).await,
-            Request::Restart { target } => self.restart(target, false).await,
-            Request::Start { target } => self.restart(target, true).await,
-            Request::Stop { target } => self.stop_service(target).await,
-            Request::Attach { .. } => Err("attach requires a raw socket handoff".to_owned()),
-            Request::Resize {
+            RequestOp::Enable { kind, path } => {
+                let service = self.enable(kind, PathBuf::from(path)).await?;
+                Ok(json!({ "service": service }))
+            }
+            RequestOp::Disable { name } => {
+                self.disable(&name).await?;
+                Ok(Value::Null)
+            }
+            RequestOp::Start { name } => {
+                let service = self.restart(&name, true).await?;
+                Ok(json!({ "service": service }))
+            }
+            RequestOp::Stop { name } => {
+                let service = self.stop_service(&name).await?;
+                Ok(json!({ "service": service }))
+            }
+            RequestOp::Restart { name } => {
+                let service = self.restart(&name, false).await?;
+                Ok(json!({ "service": service }))
+            }
+            RequestOp::HistoryList { name } => {
+                let records = self.history_list(&name).await?;
+                Ok(json!({ "service": name, "records": records }))
+            }
+            RequestOp::HistoryChunk {
                 name,
-                token,
-                cols,
-                rows,
-            } => self.resize(name, token, cols, rows).await,
-            Request::HistoryList { target } => self.history_list(target).await,
-            Request::HistoryChunk {
-                target,
-                id,
+                run_id,
                 offset,
                 limit,
-            } => self.history_chunk(target, id, offset, limit).await,
-            Request::ManagerShutdown
-            | Request::ManagerHandoff { .. }
-            | Request::ManagerRelinquish => {
-                Err("manager lifecycle requests must use their dedicated control path".to_owned())
+            } => {
+                let chunk = self.history_chunk(&name, run_id, offset, limit).await?;
+                Ok(serde_json::to_value(chunk)
+                    .map_err(|error| ProtocolError::internal_error(error.to_string()))?)
             }
+            RequestOp::Hello { .. } | RequestOp::Watch | RequestOp::Attach { .. } => Err(
+                ProtocolError::invalid_state("operation must use its dedicated connection path"),
+            ),
         }
     }
 
-    async fn history_list(&mut self, target: Target) -> std::result::Result<Response, String> {
-        let (name, _) = self.resolve_target(&target)?;
+    fn get_service(&self, name: &str) -> Result<Service, ProtocolError> {
+        validate_target_name(name)?;
+        self.services
+            .get(name)
+            .map(ManagedService::to_public)
+            .ok_or_else(|| ProtocolError::service_not_found(name))
+    }
+
+    async fn history_list(&self, name: &str) -> Result<Vec<HistoryRecord>, ProtocolError> {
+        validate_target_name(name)?;
         let service = self
             .services
-            .get(&name)
-            .ok_or_else(|| format!("service {name:?} is not managed"))?;
+            .get(name)
+            .ok_or_else(|| ProtocolError::service_not_found(name))?;
         match crate::runner_protocol::request(
             &service.runner_socket,
-            &name,
+            name,
             RunnerRequest::HistoryList,
         )
         .await
-        .map_err(|error| error.to_string())?
+        .map_err(|error| ProtocolError::runner_unavailable(name, error.message))?
         {
-            RunnerResponse::HistoryList { records } => Ok(Response::HistoryList {
-                service: name,
-                records: records
-                    .into_iter()
-                    .map(|record| HistoryRecord {
-                        id: record.id,
-                        bytes: record.bytes,
-                        current: record.current,
-                        persisted: record.persisted,
-                    })
-                    .collect(),
-            }),
-            response => Err(format!("unexpected runner history response: {response:?}")),
+            RunnerResponse::HistoryList { records } => Ok(records
+                .into_iter()
+                .map(|record| HistoryRecord {
+                    run_id: record.id,
+                    bytes: record.bytes,
+                    current: record.current,
+                    persisted: record.persisted,
+                })
+                .collect()),
+            response => Err(ProtocolError::runner_unavailable(
+                name,
+                format!("unexpected runner history response: {response:?}"),
+            )),
         }
     }
 
     async fn history_chunk(
-        &mut self,
-        target: Target,
-        id: String,
+        &self,
+        name: &str,
+        run_id: String,
         offset: u64,
         limit: u32,
-    ) -> std::result::Result<Response, String> {
-        let (name, _) = self.resolve_target(&target)?;
+    ) -> Result<HistoryChunkData, ProtocolError> {
+        validate_target_name(name)?;
         let service = self
             .services
-            .get(&name)
-            .ok_or_else(|| format!("service {name:?} is not managed"))?;
+            .get(name)
+            .ok_or_else(|| ProtocolError::service_not_found(name))?;
         match crate::runner_protocol::request(
             &service.runner_socket,
-            &name,
+            name,
             RunnerRequest::HistoryChunk {
-                id: id.clone(),
+                id: run_id.clone(),
                 offset,
                 limit,
             },
         )
         .await
-        .map_err(|error| error.to_string())?
         {
-            RunnerResponse::HistoryChunk {
+            Ok(RunnerResponse::HistoryChunk {
                 id,
                 offset,
                 next_offset,
@@ -457,164 +533,233 @@ impl ManagerState {
                 total_lines,
                 eof,
                 content,
-            } => Ok(Response::HistoryChunk {
-                service: name,
-                id,
+            }) => Ok(HistoryChunkData {
+                service: name.to_owned(),
+                run_id: id,
                 offset,
                 next_offset,
-                total,
+                total_bytes: total,
                 total_lines,
                 eof,
                 content,
             }),
-            response => Err(format!("unexpected runner history response: {response:?}")),
+            Ok(response) => Err(ProtocolError::runner_unavailable(
+                name,
+                format!("unexpected runner history response: {response:?}"),
+            )),
+            Err(error) => match error.code {
+                RunnerErrorCode::HistoryNotFound => {
+                    Err(ProtocolError::history_not_found(name, &run_id))
+                }
+                RunnerErrorCode::InvalidRequest => Err(ProtocolError::invalid_request(
+                    Some("run_id"),
+                    error.message,
+                )),
+                _ => Err(ProtocolError::runner_unavailable(name, error.message)),
+            },
         }
     }
 
-    async fn enable(
-        &mut self,
-        directory: PathBuf,
-        file: Option<PathBuf>,
-    ) -> std::result::Result<Response, String> {
-        let source = match file {
-            Some(path) => {
-                if !path.is_absolute() {
-                    return Err("configuration path must be absolute".to_owned());
-                }
-                let parent =
-                    fs::canonicalize(path.parent().ok_or("configuration path must name a file")?)
-                        .map_err(|error| error.to_string())?;
-                let file_path = parent.join(
-                    path.file_name()
-                        .ok_or("configuration path must name a file")?,
-                );
-                if !file_path.is_file() {
-                    return Err(format!(
-                        "configuration path is not a regular file: {}",
-                        file_path.display()
-                    ));
-                }
-                ServiceSource::File(file_path)
-            }
-            None => ServiceSource::Directory(
-                fs::canonicalize(&directory).map_err(|error| error.to_string())?,
-            ),
-        };
-        let service =
-            load_source(&source, &self.base_environment).map_err(|error| error.to_string())?;
-        let link = self.paths.registry_dir().join(&service.config.name);
-        if let Ok(metadata) = fs::symlink_metadata(&link) {
-            if !metadata.file_type().is_symlink() {
-                return Err(format!(
-                    "service name {:?} has a legacy non-symlink entry at {}; remove it and re-enable",
-                    service.config.name,
-                    link.display()
-                ));
-            }
-            return Err(format!(
-                "service name {:?} is already enabled",
-                service.config.name
+    async fn enable(&mut self, kind: EnableKind, path: PathBuf) -> Result<Service, ProtocolError> {
+        let path_str = path.display().to_string();
+        if !path.is_absolute() {
+            return Err(ProtocolError::invalid_request(
+                Some("path"),
+                "enable path must be absolute",
             ));
         }
-        if self.services.contains_key(&service.config.name) {
-            return Err(format!(
-                "service name {:?} is already managed",
-                service.config.name
+        let source = match kind {
+            EnableKind::Directory => {
+                if !path.exists() {
+                    return Err(ProtocolError::invalid_config(
+                        Some(&path_str),
+                        format!("service directory does not exist: {path_str}"),
+                    ));
+                }
+                if !path.is_dir() {
+                    return Err(ProtocolError::invalid_config(
+                        Some(&path_str),
+                        format!("service directory is not a directory: {path_str}"),
+                    ));
+                }
+                let canonical = fs::canonicalize(&path).map_err(|error| {
+                    ProtocolError::invalid_config(Some(&path_str), error.to_string())
+                })?;
+                ServiceSource::Directory(canonical)
+            }
+            EnableKind::File => {
+                if !path.exists() {
+                    return Err(ProtocolError::invalid_config(
+                        Some(&path_str),
+                        format!("configuration file does not exist: {path_str}"),
+                    ));
+                }
+                if !path.is_file() {
+                    return Err(ProtocolError::invalid_config(
+                        Some(&path_str),
+                        format!("configuration path is not a regular file: {path_str}"),
+                    ));
+                }
+                let parent = path.parent().ok_or_else(|| {
+                    ProtocolError::invalid_config(
+                        Some(&path_str),
+                        "configuration path must name a file",
+                    )
+                })?;
+                let canonical_parent = fs::canonicalize(parent).map_err(|error| {
+                    ProtocolError::invalid_config(Some(&path_str), error.to_string())
+                })?;
+                let file_name = path.file_name().ok_or_else(|| {
+                    ProtocolError::invalid_config(
+                        Some(&path_str),
+                        "configuration path must name a file",
+                    )
+                })?;
+                ServiceSource::File(canonical_parent.join(file_name))
+            }
+        };
+
+        let service = load_source(&source, &self.base_environment)
+            .map_err(|error| ProtocolError::invalid_config(Some(&path_str), error.to_string()))?;
+        let name = service.config.name.clone();
+        let link = self.paths.registry_dir().join(&name);
+        if let Ok(metadata) = fs::symlink_metadata(&link) {
+            if !metadata.file_type().is_symlink() {
+                return Err(ProtocolError::service_already_exists(
+                    &name,
+                    format!(
+                        "service name {name:?} has a legacy non-symlink entry at {}; remove it and re-enable",
+                        link.display()
+                    ),
+                ));
+            }
+            return Err(ProtocolError::service_already_exists(
+                &name,
+                format!("service name {name:?} is already enabled"),
+            ));
+        }
+        if self.services.contains_key(&name) {
+            return Err(ProtocolError::service_already_exists(
+                &name,
+                format!("service name {name:?} is already managed"),
             ));
         }
         let target = match &source {
             ServiceSource::Directory(path) | ServiceSource::File(path) => path,
         };
-        symlink(target, &link)
-            .map_err(|error| format!("create enable link {}: {error}", link.display()))?;
-        if let Err(error) = self.ensure_service(service).await {
-            return match fs::remove_file(&link) {
+        symlink(target, &link).map_err(|error| {
+            ProtocolError::internal_error(format!("create enable link {}: {error}", link.display()))
+        })?;
+        match self.ensure_service(service).await {
+            Ok(snapshot) => {
+                info!(path = %target.display(), "service enabled");
+                Ok(snapshot)
+            }
+            Err(error) => match fs::remove_file(&link) {
                 Ok(()) => Err(error),
-                Err(rollback_error) => Err(format!(
-                    "{error}; rollback failed removing enable link {}: {rollback_error}",
+                Err(rollback_error) => Err(ProtocolError::internal_error(format!(
+                    "{}; rollback failed removing enable link {}: {rollback_error}",
+                    error.message,
                     link.display()
-                )),
-            };
+                ))),
+            },
         }
-        info!(path = %target.display(), "service enabled");
-        Ok(Response::Ok)
     }
 
-    async fn disable(&mut self, target: Target) -> std::result::Result<Response, String> {
-        let (name, _) = self.resolve_target(&target)?;
+    async fn disable(&mut self, name: &str) -> Result<(), ProtocolError> {
+        validate_target_name(name)?;
         let socket = self
             .services
-            .get(&name)
+            .get(name)
             .map(|service| service.runner_socket.clone())
-            .ok_or_else(|| format!("service {name:?} is not managed"))?;
-        stop_runner(&socket, &name).await?;
-        let link = self.paths.registry_dir().join(&name);
-        fs::remove_file(&link).map_err(|error| format!("remove enable link: {error}"))?;
-        if let Some(service) = self.services.remove(&name) {
+            .ok_or_else(|| ProtocolError::service_not_found(name))?;
+        stop_runner(&socket, name)
+            .await
+            .map_err(|message| ProtocolError::runner_unavailable(name, message))?;
+        let link = self.paths.registry_dir().join(name);
+        fs::remove_file(&link).map_err(|error| {
+            ProtocolError::internal_error(format!("remove enable link: {error}"))
+        })?;
+        if let Some(service) = self.services.remove(name) {
             service.watcher.abort();
         }
-        let _ = fs::remove_dir(self.paths.runner_dir(&name));
+        let _ = fs::remove_dir(self.paths.runner_dir(name));
+        self.watch_hub.publish_removed(name);
         info!(service = %name, "service removed");
-        Ok(Response::Ok)
+        Ok(())
     }
 
-    async fn stop_service(&mut self, target: Target) -> Result<Response, String> {
-        let (name, _) = self.resolve_target(&target)?;
-        let service = self.services[&name].definition.clone();
-        let socket = self.ensure_runner_socket(&name).await?;
-        let status = self.fetch_runner_status(&socket, &name).await?;
-        require_start_stop(&name, &status)?;
+    async fn stop_service(&mut self, name: &str) -> Result<Service, ProtocolError> {
+        validate_target_name(name)?;
+        let service = self
+            .services
+            .get(name)
+            .ok_or_else(|| ProtocolError::service_not_found(name))?
+            .definition
+            .clone();
+        let socket = self.ensure_runner_socket(name).await?;
+        let status = self.fetch_runner_status(&socket, name).await?;
         if status.spec.is_none() {
             self.runner_ok(
                 &socket,
-                &name,
+                name,
                 RunnerRequest::ConfigureStopped {
                     spec: LaunchSpec::from_loaded(&service),
-                    log_directory: self.paths.logs_dir().join(&name).display().to_string(),
+                    log_directory: self.paths.logs_dir().join(name).display().to_string(),
                 },
             )
             .await?;
         } else {
-            self.runner_ok(&socket, &name, RunnerRequest::StopService)
+            self.runner_ok(&socket, name, RunnerRequest::StopService)
                 .await?;
         }
-        let status = self.fetch_runner_status(&socket, &name).await?;
-        self.track_service(service, socket, status)?;
-        Ok(Response::Ok)
+        let status = self.fetch_runner_status(&socket, name).await?;
+        Ok(self.track_service(service, socket, status))
     }
 
-    async fn restart(
-        &mut self,
-        target: Target,
-        start_only: bool,
-    ) -> std::result::Result<Response, String> {
-        let (name, _) = self.resolve_target(&target)?;
+    async fn restart(&mut self, name: &str, start_only: bool) -> Result<Service, ProtocolError> {
+        validate_target_name(name)?;
+        if !self.services.contains_key(name) {
+            return Err(ProtocolError::service_not_found(name));
+        }
         if start_only {
-            let socket = self.ensure_runner_socket(&name).await?;
-            let status = self.fetch_runner_status(&socket, &name).await?;
-            require_start_stop(&name, &status)?;
+            let socket = self.ensure_runner_socket(name).await?;
+            let status = self.fetch_runner_status(&socket, name).await?;
             if matches!(
                 status.state,
                 RunnerServiceState::Starting
                     | RunnerServiceState::Running
                     | RunnerServiceState::Restarting
             ) {
-                self.services.get_mut(&name).unwrap().status = status;
-                return Ok(Response::Ok);
+                let managed = self.services.get_mut(name).unwrap();
+                managed.status = status;
+                let snapshot = managed.to_public();
+                self.watch_hub.publish_updated(snapshot.clone());
+                return Ok(snapshot);
             }
         }
-        let source = read_enabled_source(&self.paths.registry_dir().join(&name))?;
-        let service =
-            load_source(&source, &self.base_environment).map_err(|error| error.to_string())?;
+        let link = self.paths.registry_dir().join(name);
+        let source = read_enabled_source(&link).map_err(|message| {
+            ProtocolError::invalid_config(Some(&link.display().to_string()), message)
+        })?;
+        let source_path = match &source {
+            ServiceSource::Directory(p) | ServiceSource::File(p) => p.display().to_string(),
+        };
+        let service = load_source(&source, &self.base_environment).map_err(|error| {
+            ProtocolError::invalid_config(Some(&source_path), error.to_string())
+        })?;
         if service.config.name != name {
-            return Err(format!(
-                "start/restart cannot rename enabled service from {name:?} to {:?}; disable it first",
-                service.config.name
+            return Err(ProtocolError::invalid_config(
+                Some(&source_path),
+                format!(
+                    "start/restart cannot rename enabled service from {name:?} to {:?}; disable it first",
+                    service.config.name
+                ),
             ));
         }
-        let socket = self.ensure_runner_socket(&name).await?;
+        let socket = self.ensure_runner_socket(name).await?;
         let spec = LaunchSpec::from_loaded(&service);
-        let log_directory = self.paths.logs_dir().join(&name).display().to_string();
+        let log_directory = self.paths.logs_dir().join(name).display().to_string();
         let request = if start_only {
             RunnerRequest::StartService {
                 spec,
@@ -626,128 +771,112 @@ impl ManagerState {
                 log_directory,
             }
         };
-        self.runner_ok(&socket, &name, request).await?;
-        let status = self.fetch_runner_status(&socket, &name).await?;
-        self.track_service(service, socket, status)?;
+        self.runner_ok(&socket, name, request).await?;
+        let status = self.fetch_runner_status(&socket, name).await?;
+        let snapshot = self.track_service(service, socket, status);
         info!(service = %name, "service restarted");
-        Ok(Response::Ok)
-    }
-
-    fn resolve_target(&self, target: &Target) -> std::result::Result<(String, PathBuf), String> {
-        match target {
-            Target::Name(name) => {
-                validate_target_name(name)?;
-                let service = self
-                    .services
-                    .get(name)
-                    .ok_or_else(|| format!("service {name:?} is not managed"))?;
-                Ok((name.clone(), service.definition.directory.clone()))
-            }
-            Target::Directory(directory) => {
-                let directory = fs::canonicalize(directory).map_err(|error| error.to_string())?;
-                let names = self
-                    .services
-                    .iter()
-                    .filter(|(_, service)| service.definition.directory == directory)
-                    .map(|(name, _)| name.clone());
-                let name = crate::client::unique_service_name_for_directory(names, &directory)
-                    .map_err(|error| error.to_string())?;
-                Ok((name, directory))
-            }
-        }
+        Ok(snapshot)
     }
 
     async fn prepare_attach(
         &mut self,
         name: String,
-    ) -> std::result::Result<AttachSetup, PrepareAttachError> {
-        let service = self.services.get(&name).ok_or_else(|| {
-            PrepareAttachError::Message(format!("service {name:?} is not managed"))
-        })?;
-        let socket = service.runner_socket.clone();
-        let status = self
-            .fetch_runner_status(&socket, &name)
-            .await
-            .map_err(|error| {
-                PrepareAttachError::Message(format!("cannot query service runner: {error}"))
-            })?;
+        cols: Option<u16>,
+        rows: Option<u16>,
+    ) -> Result<AttachSetup, ProtocolError> {
+        validate_target_name(&name)?;
+        let (socket, tty) = {
+            let service = self
+                .services
+                .get(&name)
+                .ok_or_else(|| ProtocolError::service_not_found(&name))?;
+            (service.runner_socket.clone(), service.definition.config.tty)
+        };
+        let status = self.fetch_runner_status(&socket, &name).await?;
         if let Some(service) = self.services.get_mut(&name) {
-            service.status = status.clone();
+            if service.status != status {
+                service.status = status.clone();
+                self.watch_hub.publish_updated(service.to_public());
+            }
         }
         if !matches!(status.state, RunnerServiceState::Running) || status.pid.is_none() {
             if status.recent_failures >= 3 {
-                return Err(PrepareAttachError::CrashLoop {
-                    name,
-                    recent_failures: status.recent_failures,
-                    latest_log: status.latest_log,
-                });
+                return Err(ProtocolError::attach_crash_loop(
+                    &name,
+                    status.recent_failures,
+                    status.window_seconds,
+                    status.latest_log,
+                ));
             }
-            return Err(PrepareAttachError::Message(format!(
-                "service {:?} is not running",
-                name
-            )));
+            return Err(ProtocolError::service_not_running(
+                &name,
+                public_service_state(status.state),
+            ));
         }
 
         let mut frame = crate::runner_protocol::connect(&socket, &name)
             .await
-            .map_err(|error| PrepareAttachError::Message(error.to_string()))?;
+            .map_err(|error| ProtocolError::runner_unavailable(&name, error.to_string()))?;
         send_json(&mut frame, &RunnerRequest::Attach)
             .await
-            .map_err(|error| PrepareAttachError::Message(error.to_string()))?;
+            .map_err(|error| ProtocolError::runner_unavailable(&name, error.to_string()))?;
         let response = receive_json::<RunnerResponse>(&mut frame)
             .await
-            .map_err(|error| PrepareAttachError::Message(error.to_string()))?;
+            .map_err(|error| ProtocolError::runner_unavailable(&name, error.to_string()))?;
         match response {
-            RunnerResponse::Attach { token } => Ok(AttachSetup {
-                token,
-                runner_stream: into_handoff(frame)
-                    .map_err(|error| PrepareAttachError::Message(error.to_string()))?,
-            }),
+            RunnerResponse::Attach { token } => {
+                let runner_stream = into_handoff(frame)
+                    .map_err(|error| ProtocolError::internal_error(error.to_string()))?;
+                if tty {
+                    if let (Some(cols), Some(rows)) = (cols, rows) {
+                        let _ = crate::runner_protocol::request(
+                            &socket,
+                            &name,
+                            RunnerRequest::Resize {
+                                token: token.clone(),
+                                cols,
+                                rows,
+                            },
+                        )
+                        .await;
+                    }
+                }
+                Ok(AttachSetup {
+                    service: name,
+                    tty,
+                    writable: tty,
+                    token,
+                    runner_socket: socket,
+                    runner_stream,
+                })
+            }
             RunnerResponse::AttachUnavailable {
                 name,
                 recent_failures,
-                window_seconds: _,
+                window_seconds,
                 latest_log,
-            } => Err(PrepareAttachError::CrashLoop {
-                name,
+            } => Err(ProtocolError::attach_crash_loop(
+                &name,
                 recent_failures,
+                window_seconds,
                 latest_log,
-            }),
-            RunnerResponse::Error { message } => Err(PrepareAttachError::Message(message)),
-            response => Err(PrepareAttachError::Message(format!(
-                "unexpected runner attach response: {response:?}"
-            ))),
+            )),
+            RunnerResponse::Error { code, message } => match code {
+                RunnerErrorCode::AttachBusy => Err(ProtocolError::attach_busy(&name)),
+                RunnerErrorCode::NotRunning => Err(ProtocolError::service_not_running(
+                    &name,
+                    public_service_state(status.state),
+                )),
+                _ => Err(ProtocolError::runner_unavailable(&name, message)),
+            },
+            response => Err(ProtocolError::runner_unavailable(
+                &name,
+                format!("unexpected runner attach response: {response:?}"),
+            )),
         }
     }
 
-    async fn resize(
-        &mut self,
-        name: String,
-        token: String,
-        cols: u16,
-        rows: u16,
-    ) -> std::result::Result<Response, String> {
-        if cols == 0 || rows == 0 {
-            return Err("resize dimensions must be greater than zero".to_owned());
-        }
-        let service = self
-            .services
-            .get(&name)
-            .ok_or_else(|| format!("service {name:?} is not managed"))?;
-        match crate::runner_protocol::request(
-            &service.runner_socket,
-            &name,
-            RunnerRequest::Resize { token, cols, rows },
-        )
-        .await
-        .map_err(|error| error.to_string())?
-        {
-            RunnerResponse::Ok => Ok(Response::Ok),
-            response => Err(format!("unexpected runner resize response: {response:?}")),
-        }
-    }
-
-    async fn stop_all(&mut self) -> std::result::Result<(), String> {
+    async fn stop_all(&mut self) -> Result<(), String> {
         let services: Vec<_> = self
             .services
             .iter()
@@ -778,8 +907,9 @@ impl ManagerState {
                 let Some(service) = self.services.get_mut(&name) else {
                     return;
                 };
-                if service.watcher_generation == generation {
+                if service.watcher_generation == generation && service.status != *status {
                     service.status = *status;
+                    self.watch_hub.publish_updated(service.to_public());
                 }
             }
             RunnerUpdate::Unavailable {
@@ -795,13 +925,14 @@ impl ManagerState {
                 }
                 let definition = service.definition.clone();
                 match self.ensure_service(definition).await {
-                    Ok(()) => warn!(service = %name, "recreated unavailable runner"),
+                    Ok(_) => warn!(service = %name, "recreated unavailable runner"),
                     Err(recovery_error) => {
-                        warn!(service = %name, %error, %recovery_error, "runner unavailable");
+                        warn!(service = %name, %error, recovery_error = %recovery_error.message, "runner unavailable");
                         if let Some(service) = self.services.get_mut(&name) {
                             service.status.state = RunnerServiceState::Failed;
                             service.status.pid = None;
                             service.status.attach_active = false;
+                            self.watch_hub.publish_updated(service.to_public());
                         }
                     }
                 }
@@ -832,55 +963,31 @@ impl ManagerState {
         }
     }
 
-    fn list_services(&self) -> Vec<ServiceInfo> {
+    fn list_services(&self) -> Vec<Service> {
         let mut services: Vec<_> = self
             .services
             .values()
-            .map(|service| ServiceInfo {
-                config_file: service
-                    .definition
-                    .config_file
-                    .as_ref()
-                    .map(|path| path.display().to_string()),
-                name: service.definition.config.name.clone(),
-                directory: service.definition.directory.display().to_string(),
-                state: public_service_state(&service.status.state),
-                pid: service.status.pid,
-                tty: service.definition.config.tty,
-                restart: service.status.restart.clone(),
-                persist_logs: service.status.persist_logs,
-                attach_active: service.status.attach_active,
-                output_tail: service.status.output_tail.clone(),
-            })
+            .map(ManagedService::to_public)
             .collect();
         services.sort_by(|left, right| left.name.cmp(&right.name));
         services
     }
 }
 
-fn require_start_stop(name: &str, status: &RunnerStatus) -> Result<(), String> {
-    if status.supports_start_stop {
-        return Ok(());
-    }
-    Err(format!(
-        "service {name:?} uses an older runner without start/stop support; disable it, then enable it again. This stops the service and discards its in-memory history; persistent logs are retained"
-    ))
-}
-
-fn public_service_state(state: &RunnerServiceState) -> PublicServiceState {
+fn public_service_state(state: RunnerServiceState) -> ServiceState {
     match state {
-        RunnerServiceState::Starting => PublicServiceState::Starting,
-        RunnerServiceState::Running => PublicServiceState::Running,
-        RunnerServiceState::Restarting => PublicServiceState::Restarting,
-        RunnerServiceState::Stopped => PublicServiceState::Stopped,
-        RunnerServiceState::Failed => PublicServiceState::Failed,
+        RunnerServiceState::Starting => ServiceState::Starting,
+        RunnerServiceState::Running => ServiceState::Running,
+        RunnerServiceState::Restarting => ServiceState::Restarting,
+        RunnerServiceState::Stopped => ServiceState::Stopped,
+        RunnerServiceState::Failed => ServiceState::Failed,
     }
 }
 
 async fn stop_runner(socket: &Path, name: &str) -> Result<(), String> {
     match crate::runner_protocol::request(socket, name, RunnerRequest::Stop)
         .await
-        .map_err(|error| error.to_string())?
+        .map_err(|error| error.message)?
     {
         RunnerResponse::Ok => {
             // The runner acknowledges process termination before closing its socket.
@@ -960,7 +1067,7 @@ fn remove_stale_runner_files(paths: &ServedPaths, name: &str) {
     let _ = fs::remove_file(paths.runner_metadata(name));
 }
 
-fn validate_target_name(name: &str) -> std::result::Result<(), String> {
+fn validate_target_name(name: &str) -> Result<(), ProtocolError> {
     if name.is_empty()
         || name == "."
         || name == ".."
@@ -968,18 +1075,17 @@ fn validate_target_name(name: &str) -> std::result::Result<(), String> {
             .chars()
             .any(|character| !character.is_ascii_alphanumeric() && !"._-".contains(character))
     {
-        return Err(format!("invalid service name {name:?}"));
+        return Err(ProtocolError::invalid_request(
+            Some("name"),
+            format!("invalid service name {name:?}"),
+        ));
     }
     Ok(())
 }
 
 pub async fn request_shutdown(paths: ServedPaths) -> Result<()> {
-    match crate::protocol::request(&paths.socket_path(), Request::ManagerShutdown).await {
-        Ok(Response::Ok) => Ok(()),
-        Ok(Response::Error { message }) => stop_all_runners(&paths).await.map_err(|runner_error| {
-            anyhow::anyhow!("manager shutdown failed: {message}; fallback failed: {runner_error}")
-        }),
-        Ok(response) => bail!("unexpected manager shutdown response: {response:?}"),
+    match control_protocol::request(&paths.control_socket_path(), ControlOp::Shutdown).await {
+        Ok(()) => Ok(()),
         Err(manager_error) => stop_all_runners(&paths).await.map_err(|runner_error| {
             anyhow::anyhow!(
                 "manager is unavailable: {manager_error}; fallback shutdown failed: {runner_error}"
@@ -995,15 +1101,11 @@ pub async fn request_handoff(paths: ServedPaths) -> Result<()> {
         .ok_or_else(|| anyhow::anyhow!("handoff executable path is not valid UTF-8"))?
         .to_owned();
     let previous_generation = fs::read_to_string(paths.manager_generation()).ok();
-    match crate::protocol::transfer_request(
-        &paths.socket_path(),
-        Request::ManagerHandoff { executable },
+    control_protocol::request(
+        &paths.control_socket_path(),
+        ControlOp::Handoff { executable },
     )
-    .await?
-    {
-        Response::Ok => {}
-        response => bail!("unexpected manager handoff response: {response:?}"),
-    }
+    .await?;
     for _ in 0..RUNNER_START_ATTEMPTS {
         let current_generation = fs::read_to_string(paths.manager_generation()).ok();
         let replaced = match (&previous_generation, &current_generation) {
@@ -1011,12 +1113,8 @@ pub async fn request_handoff(paths: ServedPaths) -> Result<()> {
             (None, Some(_)) => true,
             _ => false,
         };
-        if replaced {
-            if let Ok(Response::Services { .. }) =
-                crate::protocol::request(&paths.socket_path(), Request::List).await
-            {
-                return Ok(());
-            }
+        if replaced && crate::client::list(&paths).await.is_ok() {
+            return Ok(());
         }
         sleep(RUNNER_START_DELAY).await;
     }
@@ -1026,120 +1124,25 @@ pub async fn request_handoff(paths: ServedPaths) -> Result<()> {
 }
 
 pub async fn request_relinquish(paths: ServedPaths) -> Result<()> {
-    match crate::protocol::transfer_request(&paths.socket_path(), Request::ManagerRelinquish)
-        .await?
-    {
-        Response::Ok => {}
-        response => bail!("unexpected manager relinquish response: {response:?}"),
-    }
+    control_protocol::request(&paths.control_socket_path(), ControlOp::Relinquish).await?;
     for _ in 0..RUNNER_START_ATTEMPTS {
-        if !paths.socket_path().exists() && !paths.manager_generation().exists() {
+        if !paths.socket_path().exists()
+            && !paths.control_socket_path().exists()
+            && !paths.manager_generation().exists()
+        {
             return Ok(());
         }
         sleep(RUNNER_START_DELAY).await;
     }
     Err(anyhow::anyhow!(
-        "manager did not release its socket after relinquish"
+        "manager did not release its sockets after relinquish"
     ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::ServiceConfig;
     use tempfile::tempdir;
-
-    #[tokio::test]
-    async fn old_runner_rejects_start_stop_without_receiving_a_mutating_request() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        };
-        let root = tempfile::Builder::new()
-            .prefix("served-old-")
-            .tempdir_in("/tmp")
-            .unwrap();
-        let paths = ServedPaths::from_home(root.path());
-        fs::create_dir_all(paths.runner_dir("api")).unwrap();
-        let socket = paths.runner_socket("api");
-        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-        let status: RunnerStatus = serde_json::from_value(serde_json::json!({
-            "name":"api", "runner_pid":10, "state":"Running", "pid":11, "pid_start_time":12,
-            "tty":false, "restart":"always", "persist_logs":false, "attach_active":false,
-            "output_tail":"kept", "recent_failures":0, "window_seconds":60, "latest_log":null, "spec":null
-        })).unwrap();
-        let unexpected = Arc::new(AtomicUsize::new(0));
-        let received = unexpected.clone();
-        let old_status = status.clone();
-        let server = tokio::spawn(async move {
-            loop {
-                let (stream, _) = listener.accept().await.unwrap();
-                let mut frame = crate::ipc::framed(stream);
-                let request = crate::ipc::receive_json::<RunnerRequest>(&mut frame)
-                    .await
-                    .unwrap();
-                assert!(matches!(request, RunnerRequest::Hello { .. }));
-                crate::ipc::send_json(
-                    &mut frame,
-                    &RunnerResponse::Hello {
-                        version: 1,
-                        name: "api".to_owned(),
-                    },
-                )
-                .await
-                .unwrap();
-                if let Ok(request) = crate::ipc::receive_json::<RunnerRequest>(&mut frame).await {
-                    let response = match request {
-                        RunnerRequest::Status => RunnerResponse::Status {
-                            status: old_status.clone(),
-                        },
-                        _ => {
-                            received.fetch_add(1, Ordering::SeqCst);
-                            RunnerResponse::Error {
-                                message: "unsupported request".to_owned(),
-                            }
-                        }
-                    };
-                    crate::ipc::send_json(&mut frame, &response).await.unwrap();
-                }
-            }
-        });
-        let (updates, _) = mpsc::channel(16);
-        let mut manager = ManagerState::new(paths, Default::default(), updates);
-        let mut config = ServiceConfig::template(root.path());
-        config.name = "api".to_owned();
-        manager.services.insert(
-            "api".to_owned(),
-            ManagedService {
-                definition: LoadedService {
-                    config_file: None,
-                    directory: root.path().to_owned(),
-                    config,
-                    environment: Default::default(),
-                },
-                runner_socket: socket,
-                status,
-                watcher_generation: 1,
-                watcher: tokio::spawn(std::future::pending()),
-            },
-        );
-        let start = manager
-            .restart(Target::Name("api".to_owned()), true)
-            .await
-            .unwrap_err();
-        let stop = manager
-            .stop_service(Target::Name("api".to_owned()))
-            .await
-            .unwrap_err();
-        for error in [start, stop] {
-            assert!(error.contains("older runner"));
-            assert!(error.contains("in-memory history"));
-        }
-        assert_eq!(unexpected.load(Ordering::SeqCst), 0);
-        assert_eq!(manager.services["api"].status.pid, Some(11));
-        manager.services.remove("api").unwrap().watcher.abort();
-        server.abort();
-    }
 
     #[test]
     fn enabled_source_accepts_directory_and_file_symlinks_only() {

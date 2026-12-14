@@ -12,7 +12,7 @@ use super::model::{
     HistoryView, MainUi, Notice, Page, Reader, ServiceAction, SortOrder, StateFilter, Tone,
     display_path, state_name,
 };
-use crate::protocol::{HistoryRecord, ServiceInfo, ServiceState};
+use crate::protocol::{HistoryRecord, Service, ServiceState};
 
 pub(super) fn colors_enabled() -> bool {
     std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty())
@@ -1054,7 +1054,7 @@ fn draw_services(frame: &mut Frame<'_>, ui: &mut MainUi, notice: Option<&Notice>
 fn draw_service_detail(
     frame: &mut Frame<'_>,
     area: Rect,
-    service: Option<&ServiceInfo>,
+    service: Option<&Service>,
     stale: bool,
     notice: Option<&Notice>,
 ) {
@@ -1135,7 +1135,7 @@ pub(super) fn draw_history_list(
         .unwrap_or(0);
     let id_width = records
         .iter()
-        .map(|record| record.id.width())
+        .map(|record| record.run_id.width())
         .max()
         .unwrap_or(0)
         .clamp(10, 24)
@@ -1149,7 +1149,7 @@ pub(super) fn draw_history_list(
                 if record.persisted { "disk" } else { "memory" }
             );
             let width = id_width;
-            let id = clip(&record.id, width, false);
+            let id = clip(&record.run_id, width, false);
             ListItem::new(format!(
                 "{id}{} {suffix}",
                 " ".repeat(width.saturating_sub(id.width()))
@@ -1167,7 +1167,8 @@ pub(super) fn draw_history_list(
     );
     if let Some(record) = records.get(selected) {
         frame.render_widget(
-            Paragraph::new(clip(&record.id, usize::from(areas.detail.width), false)).style(muted()),
+            Paragraph::new(clip(&record.run_id, usize::from(areas.detail.width), false))
+                .style(muted()),
             areas.detail,
         );
     }

@@ -17,7 +17,7 @@ producer | served attach api --stream
 
 版本 3 移除 `served run`、`served enable --workdir` 以及 `ServiceInfo.kind` 字段，所有受管服务
 统一为配置文件加 `enabled/` 纯软链接模型。
-manager 协议为 v12，客户端与 manager 需同步升级；runner 协议仍为 v1。
+公共 manager 协议为 NDJSON v1（详见 [PROTOCOL.md](PROTOCOL.md)），私有控制面位于 `control.sock`，内部 runner 协议为 v2。
 
 全局参数 `--output text|json` 可放在子命令前后，默认 text。
 程序参数分隔符 `--` 之后的参数属于子进程，不再由 served 解析。
@@ -84,4 +84,4 @@ EOF、断管及退出行为属于 CLI 合约，不改变 manager/runner 的内�
 显式 `--editor`、无头版外部编辑器、`--path` 和非交互/JSON 约束保持不变。
 表单保存不启用服务；实际写入修改后，对正在运行的对应服务询问是否重启，默认 Not now。外部编辑器、无头版和非交互调用不增加询问。新建模板默认 on-failure 并开启日志持久化；已有文件省略字段的默认值不变。
 
-仅 handoff/relinquish 在握手阶段兼容旧 manager v9/v10/v11，确保升级时保留 runner；普通服务操作不降级。
+跨协议大版本（从 `<= v0.18.0` 旧二进制 framed 协议）升级不做热替换，安装器自动执行一次性受控重启；同代版本继续支持零停机 handoff/relinquish。

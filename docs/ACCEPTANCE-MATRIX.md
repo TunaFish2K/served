@@ -56,25 +56,23 @@
 | 46 | `cargo test` | `config::explicit_source_resolves_cwd_and_environment_independently`、`manager_smoke::custom_sources_and_shared_workdirs_survive_recovery` |
 | 47 | `cargo test` | `manager_smoke::custom_sources_and_shared_workdirs_survive_recovery`、`legacy_config_filename_and_cwd_updates_use_directory_symlink` |
 | 48 | `cargo test` | `manager_smoke::custom_sources_and_shared_workdirs_survive_recovery` |
-| 49 | `cargo test` | `protocol::service_info_omits_removed_kind_field`、`tests/cli_output.rs`（schema v3）、runner v1 wire tests |
+| 49 | `cargo test` | `protocol::tests::wire_shapes_serialize_explicit_nulls_and_snake_case`、`protocol::tests::handshake_and_envelope_rules_match_spec`、`runner_protocol::tests::runner_v2_spec_and_errors_round_trip`、`tests/cli_output.rs`（schema v3） |
 | 50 | `cargo test` | `manager_smoke::start_stop_preserve_registration_history_and_reload_only_when_stopped` |
 | 51 | `cargo test` | `manager_smoke::stopped_services_survive_adoption_and_all_services_return_after_shutdown`、`stopped_runner_replacement_does_not_launch_a_process`、`handoff_reaps_stopped_runners_and_preserves_manual_stop` |
 | 52 | `cargo test` | `manager_smoke::stop_cancels_backoff_and_start_stop_handle_quick_exits`、runner 停止失败与有界事件队列测试 |
-| 53 | `cargo test` | `manager::tests::old_runner_rejects_start_stop_without_receiving_a_mutating_request`、runner v1 能力缺省测试 |
+| 53 | `cargo test`、`make shellcheck` | `manager_smoke::daemon_uses_fixed_home_paths_and_rejects_duplicate_manager` 验证 `served.sock` 拒绝控制面操作，`control.sock` 校验 `handoff` 参数；安装脚本检测旧协议实例并受控重启 |
 | 54 | `cargo test` | CLI start/stop parser、共享目录歧义测试、`tui::tests::pending_operations_allow_navigation_help_and_quit_but_no_new_action` |
 
-## 重写兼容 gate
+## 重写与协议 v1 gate
 
-- `protocol::enable_preserves_directory_and_optional_file` 固定 manager v12 Enable 字段。
-- `protocol::service_info_omits_removed_kind_field` 固定 `ServiceInfo` 不含已移除的 `kind`。
-- `runner_protocol::runner_status_keeps_the_v1_wire_shape` 固定既有 runner v1 status JSON。
-- `runner_protocol::watch_status_is_an_additive_v1_request` 固定新增订阅仍属于 additive v1。
-- `manager::watcher::falls_back_to_status_polling_for_an_older_v1_runner` 验证旧 runner 回退。
-- `runner::server::watch_status_streams_the_initial_value_and_changes` 验证新 runner 推送路径。
-- `worker::runtime::output_hub_pairs_snapshot_with_the_following_live_output` 验证 attach 快照与实时
-  输出之间没有丢失窗口。
-- `manager_smoke::persistent_and_memory_history_survive_service_restarts` 验证不持久化记录仍可
-  分页导出为清理后的 stdout 和结构化 JSON，且不创建日志文件。
+- `ndjson::tests::*` 与 `protocol::tests::*` 固定 NDJSON v1 帧上限（1 MiB / 8 MiB）、严格封套/握手校验、显式 `null` 序列化、严格 RFC 4648 Base64 与 16 个结构化错误码。
+- `manager::watch_hub::tests::coalesces_repeated_updates_and_preserves_removal_and_closing` 固定按服务名合并的脏状态模型（State-based Coalescing）。
+- `manager_smoke::public_protocol_v1_watch_streams_updates_removals_coalescing_and_closing` 验证 `watch` 初始快照、`service_updated`、`service_removed`、`manager_closing`（handoff/shutdown）与 Watch 模式下误发客户端包返回 `invalid_state`。
+- `manager_smoke::public_protocol_v1_attach_inline_resize_detach_and_error_close` 验证 `get`、`service_not_found`、`history_not_found`、握手与 Ready 状态机、`syncRowsCols: false` 静默忽略 resize、`attach_detach` 优雅断开以及 Attach 模式非法输入返回 `attach_closed(reason="error")`。
+- `runner_protocol::tests::runner_v2_spec_and_errors_round_trip` 固定内部 runner v2 协议与结构化 `RunnerErrorCode`。
+- `runner::server::tests::watch_status_streams_the_initial_value_and_changes` 验证 runner 状态推送路径。
+- `worker::runtime::tests::output_hub_pairs_snapshot_with_the_following_live_output` 验证 attach 快照与实时输出之间没有丢失窗口。
+- `manager_smoke::persistent_and_memory_history_survive_service_restarts` 验证不持久化记录仍可分页导出为清理后的 stdout 和结构化 JSON，且不创建日志文件。
 
 ## 手册与 AI skill
 

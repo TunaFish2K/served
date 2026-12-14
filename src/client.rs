@@ -3,20 +3,27 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use thiserror::Error;
+use tokio::net::{
+    UnixStream,
+    unix::{OwnedReadHalf, OwnedWriteHalf},
+};
+
 use crate::{
+    ndjson::{
+        CLIENT_MAX_LINE_BYTES, FrameReadError, NdjsonReader, SERVER_MAX_LINE_BYTES, new_packet_id,
+        write_ndjson,
+    },
     paths::ServedPaths,
     protocol::{
-        Frame, HandoffStream, Request, Response, ServiceInfo, Target, connect, into_handoff,
-        receive_json, send_json,
+        AttachClientEvent, AttachCloseReason, AttachOkData, AttachServerEvent, ClientMeta,
+        ClientRequestWire, ClosingReason, EnableKind, ErrorObject, HistoryChunkData, HistoryRecord,
+        PUBLIC_PROTOCOL_VERSION, Service, WatchEvent, encode_base64,
     },
 };
-use anyhow::{Context, Result, bail};
-use thiserror::Error;
-
-pub struct AttachSession {
-    pub stream: HandoffStream,
-    pub token: String,
-}
 
 #[derive(Debug, Clone, Error)]
 #[error(
@@ -29,84 +36,428 @@ pub struct AttachUnavailable {
     pub latest_log: Option<PathBuf>,
 }
 
-pub async fn request(paths: &ServedPaths, request: Request) -> Result<Response> {
-    crate::protocol::request(&paths.socket_path(), request).await
+#[derive(Debug, Error)]
+pub enum RpcError {
+    #[error("{0}")]
+    Transport(#[from] anyhow::Error),
+    #[error("{}", .0.message)]
+    Protocol(ErrorObject),
 }
 
-pub async fn attach(paths: &ServedPaths, name: String) -> Result<AttachSession> {
-    let mut frame = connect(&paths.socket_path()).await?;
-    send_json(&mut frame, &Request::Attach { name }).await?;
-    let token = match receive_json::<Response>(&mut frame).await? {
-        Response::Attach { token } => token,
-        Response::AttachUnavailable {
-            name,
-            recent_failures,
-            window_seconds,
-            latest_log,
-        } => {
-            return Err(AttachUnavailable {
-                name,
-                recent_failures,
-                window_seconds,
-                latest_log: latest_log.map(PathBuf::from),
-            }
-            .into());
+pub struct ClientConnection {
+    reader: NdjsonReader<OwnedReadHalf>,
+    writer: OwnedWriteHalf,
+}
+
+impl ClientConnection {
+    pub async fn connect(paths: &ServedPaths) -> Result<Self> {
+        Self::connect_socket(&paths.socket_path()).await
+    }
+
+    pub async fn connect_socket(socket_path: &Path) -> Result<Self> {
+        let stream = UnixStream::connect(socket_path)
+            .await
+            .with_context(|| format!("connect to manager socket {}", socket_path.display()))?;
+        let (read_half, write_half) = stream.into_split();
+        let mut conn = Self {
+            reader: NdjsonReader::new(read_half),
+            writer: write_half,
+        };
+        let client = ClientMeta {
+            name: "served-cli".to_owned(),
+            version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+        };
+        conn.rpc("hello", json!({ "client": client }))
+            .await
+            .map_err(|error| anyhow::anyhow!("manager handshake failed: {error}"))?;
+        Ok(conn)
+    }
+
+    pub async fn rpc(&mut self, op: &'static str, params: Value) -> Result<Value, RpcError> {
+        let id = new_packet_id();
+        let packet = ClientRequestWire {
+            version: PUBLIC_PROTOCOL_VERSION,
+            id: id.clone(),
+            op,
+            params,
+        };
+        write_ndjson(&mut self.writer, &packet, CLIENT_MAX_LINE_BYTES)
+            .await
+            .context("send manager request")?;
+        let response = self
+            .reader
+            .read_object(SERVER_MAX_LINE_BYTES)
+            .await
+            .map_err(|error| anyhow::anyhow!("read manager response: {error:?}"))?;
+        if response.get("version").and_then(Value::as_u64)
+            != Some(u64::from(PUBLIC_PROTOCOL_VERSION))
+        {
+            return Err(RpcError::Transport(anyhow::anyhow!(
+                "manager protocol version mismatch"
+            )));
         }
-        Response::Error { message } => anyhow::bail!("attach: {message}"),
-        response => anyhow::bail!("unexpected attach response: {response:?}"),
-    };
-    Ok(AttachSession {
-        stream: into_handoff(frame)?,
-        token,
-    })
-}
-
-pub async fn attach_current(
-    paths: &ServedPaths,
-    directory: impl AsRef<Path>,
-) -> Result<(String, AttachSession)> {
-    let directory = fs::canonicalize(directory).context("canonicalize current directory")?;
-    let response = request(paths, Request::List).await?;
-    let Response::Services { services } = response else {
-        bail!("unexpected manager response while resolving current service")
-    };
-    let name = service_name_for_directory(&services, &directory)?;
-    let session = attach(paths, name.clone()).await?;
-    Ok((name, session))
-}
-
-pub async fn open_resize_control(paths: &ServedPaths) -> Result<Frame> {
-    connect(&paths.socket_path()).await
-}
-
-pub async fn send_resize(
-    frame: &mut Frame,
-    name: &str,
-    token: &str,
-    cols: u16,
-    rows: u16,
-) -> Result<()> {
-    send_json(
-        frame,
-        &Request::Resize {
-            name: name.to_owned(),
-            token: token.to_owned(),
-            cols,
-            rows,
-        },
-    )
-    .await?;
-    match receive_json::<Response>(frame).await? {
-        Response::Ok => Ok(()),
-        Response::Error { message } => bail!("resize: {message}"),
-        response => bail!("unexpected resize response: {response:?}"),
+        if response.get("reply_to").and_then(Value::as_str) != Some(id.as_str()) {
+            return Err(RpcError::Transport(anyhow::anyhow!(
+                "manager response reply_to mismatch"
+            )));
+        }
+        match response.get("ok").and_then(Value::as_bool) {
+            Some(true) => Ok(response.get("data").cloned().unwrap_or(Value::Null)),
+            Some(false) => {
+                let err_value = response
+                    .get("error")
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("error response missing error object"))?;
+                let error: ErrorObject =
+                    serde_json::from_value(err_value).context("decode manager error object")?;
+                Err(RpcError::Protocol(error))
+            }
+            None => Err(RpcError::Transport(anyhow::anyhow!(
+                "invalid manager response envelope"
+            ))),
+        }
     }
 }
 
-pub(crate) fn service_name_for_directory(
-    services: &[ServiceInfo],
+pub struct WatchStream {
+    reader: NdjsonReader<OwnedReadHalf>,
+    _writer: OwnedWriteHalf,
+}
+
+impl WatchStream {
+    pub async fn next_event(&mut self) -> Result<Option<WatchEvent>> {
+        let map = match self.reader.read_object(SERVER_MAX_LINE_BYTES).await {
+            Ok(map) => map,
+            Err(FrameReadError::Eof) => return Ok(None),
+            Err(error) => bail!("read watch event: {error:?}"),
+        };
+        if map.get("version").and_then(Value::as_u64) != Some(u64::from(PUBLIC_PROTOCOL_VERSION)) {
+            bail!("watch event protocol version mismatch");
+        }
+        let event = map
+            .get("event")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("watch packet missing event field"))?;
+        let data = map
+            .get("data")
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("watch packet missing data field"))?;
+        match event {
+            "service_updated" => {
+                #[derive(Deserialize)]
+                struct Payload {
+                    service: Service,
+                }
+                let payload: Payload =
+                    serde_json::from_value(data).context("decode service_updated event")?;
+                Ok(Some(WatchEvent::ServiceUpdated {
+                    service: payload.service,
+                }))
+            }
+            "service_removed" => {
+                #[derive(Deserialize)]
+                struct Payload {
+                    name: String,
+                }
+                let payload: Payload =
+                    serde_json::from_value(data).context("decode service_removed event")?;
+                Ok(Some(WatchEvent::ServiceRemoved { name: payload.name }))
+            }
+            "manager_closing" => {
+                #[derive(Deserialize)]
+                struct Payload {
+                    reason: ClosingReason,
+                }
+                let payload: Payload =
+                    serde_json::from_value(data).context("decode manager_closing event")?;
+                Ok(Some(WatchEvent::ManagerClosing {
+                    reason: payload.reason,
+                }))
+            }
+            other => bail!("unknown watch event {other:?}"),
+        }
+    }
+}
+
+pub struct AttachSession {
+    pub info: AttachOkData,
+    reader: NdjsonReader<OwnedReadHalf>,
+    writer: OwnedWriteHalf,
+}
+
+pub struct AttachReader {
+    reader: NdjsonReader<OwnedReadHalf>,
+}
+
+pub struct AttachWriter {
+    writer: OwnedWriteHalf,
+}
+
+impl AttachSession {
+    pub fn split(self) -> (AttachOkData, AttachReader, AttachWriter) {
+        (
+            self.info,
+            AttachReader {
+                reader: self.reader,
+            },
+            AttachWriter {
+                writer: self.writer,
+            },
+        )
+    }
+}
+
+impl AttachReader {
+    pub async fn next_event(&mut self) -> Result<Option<AttachServerEvent>> {
+        let map = match self.reader.read_object(SERVER_MAX_LINE_BYTES).await {
+            Ok(map) => map,
+            Err(FrameReadError::Eof) => return Ok(None),
+            Err(error) => bail!("read attach event: {error:?}"),
+        };
+        if map.get("version").and_then(Value::as_u64) != Some(u64::from(PUBLIC_PROTOCOL_VERSION)) {
+            bail!("attach event protocol version mismatch");
+        }
+        let event = map
+            .get("event")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("attach packet missing event field"))?;
+        let data = map
+            .get("data")
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("attach packet missing data field"))?;
+        match event {
+            "attach_output" => {
+                #[derive(Deserialize)]
+                struct Payload {
+                    chunk: String,
+                }
+                let payload: Payload =
+                    serde_json::from_value(data).context("decode attach_output event")?;
+                Ok(Some(AttachServerEvent::AttachOutput {
+                    chunk: payload.chunk,
+                }))
+            }
+            "attach_closed" => {
+                #[derive(Deserialize)]
+                struct Payload {
+                    reason: AttachCloseReason,
+                    message: Option<String>,
+                }
+                let payload: Payload =
+                    serde_json::from_value(data).context("decode attach_closed event")?;
+                Ok(Some(AttachServerEvent::AttachClosed {
+                    reason: payload.reason,
+                    message: payload.message,
+                }))
+            }
+            other => bail!("unknown attach server event {other:?}"),
+        }
+    }
+}
+
+impl AttachWriter {
+    pub async fn send_input(&mut self, bytes: &[u8]) -> Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let packet = AttachClientEvent::AttachInput {
+            chunk: encode_base64(bytes),
+        }
+        .into_packet();
+        write_ndjson(&mut self.writer, &packet, CLIENT_MAX_LINE_BYTES)
+            .await
+            .context("send attach_input")
+    }
+
+    pub async fn send_resize(&mut self, cols: u16, rows: u16) -> Result<()> {
+        let packet = AttachClientEvent::AttachResize { cols, rows }.into_packet();
+        write_ndjson(&mut self.writer, &packet, CLIENT_MAX_LINE_BYTES)
+            .await
+            .context("send attach_resize")
+    }
+
+    pub async fn send_detach(&mut self) -> Result<()> {
+        let packet = AttachClientEvent::AttachDetach.into_packet();
+        write_ndjson(&mut self.writer, &packet, CLIENT_MAX_LINE_BYTES)
+            .await
+            .context("send attach_detach")
+    }
+}
+
+pub async fn list(paths: &ServedPaths) -> Result<Vec<Service>> {
+    let mut conn = ClientConnection::connect(paths).await?;
+    let data = conn.rpc("list", Value::Null).await?;
+    #[derive(Deserialize)]
+    struct ListData {
+        services: Vec<Service>,
+    }
+    let parsed: ListData = serde_json::from_value(data).context("decode list response")?;
+    Ok(parsed.services)
+}
+
+pub async fn get(paths: &ServedPaths, name: &str) -> Result<Service> {
+    let mut conn = ClientConnection::connect(paths).await?;
+    let data = conn.rpc("get", json!({ "name": name })).await?;
+    decode_service_data(data)
+}
+
+pub async fn enable(paths: &ServedPaths, kind: EnableKind, path: &Path) -> Result<Service> {
+    let mut conn = ClientConnection::connect(paths).await?;
+    let data = conn
+        .rpc(
+            "enable",
+            json!({ "kind": kind, "path": path.display().to_string() }),
+        )
+        .await?;
+    decode_service_data(data)
+}
+
+pub async fn disable(paths: &ServedPaths, name: &str) -> Result<()> {
+    let mut conn = ClientConnection::connect(paths).await?;
+    conn.rpc("disable", json!({ "name": name })).await?;
+    Ok(())
+}
+
+pub async fn start(paths: &ServedPaths, name: &str) -> Result<Service> {
+    let mut conn = ClientConnection::connect(paths).await?;
+    let data = conn.rpc("start", json!({ "name": name })).await?;
+    decode_service_data(data)
+}
+
+pub async fn stop(paths: &ServedPaths, name: &str) -> Result<Service> {
+    let mut conn = ClientConnection::connect(paths).await?;
+    let data = conn.rpc("stop", json!({ "name": name })).await?;
+    decode_service_data(data)
+}
+
+pub async fn restart(paths: &ServedPaths, name: &str) -> Result<Service> {
+    let mut conn = ClientConnection::connect(paths).await?;
+    let data = conn.rpc("restart", json!({ "name": name })).await?;
+    decode_service_data(data)
+}
+
+pub async fn history_list(paths: &ServedPaths, name: &str) -> Result<(String, Vec<HistoryRecord>)> {
+    let mut conn = ClientConnection::connect(paths).await?;
+    let data = conn.rpc("history_list", json!({ "name": name })).await?;
+    #[derive(Deserialize)]
+    struct HistoryListData {
+        service: String,
+        records: Vec<HistoryRecord>,
+    }
+    let parsed: HistoryListData =
+        serde_json::from_value(data).context("decode history_list response")?;
+    Ok((parsed.service, parsed.records))
+}
+
+pub async fn history_chunk(
+    paths: &ServedPaths,
+    name: &str,
+    run_id: &str,
+    offset: u64,
+    limit: u32,
+) -> Result<HistoryChunkData> {
+    let mut conn = ClientConnection::connect(paths).await?;
+    let data = conn
+        .rpc(
+            "history_chunk",
+            json!({
+                "name": name,
+                "run_id": run_id,
+                "offset": offset,
+                "limit": limit,
+            }),
+        )
+        .await?;
+    serde_json::from_value(data).context("decode history_chunk response")
+}
+
+pub async fn watch(paths: &ServedPaths) -> Result<(Vec<Service>, WatchStream)> {
+    let mut conn = ClientConnection::connect(paths).await?;
+    let data = conn.rpc("watch", Value::Null).await?;
+    #[derive(Deserialize)]
+    struct WatchData {
+        services: Vec<Service>,
+    }
+    let parsed: WatchData = serde_json::from_value(data).context("decode watch snapshot")?;
+    Ok((
+        parsed.services,
+        WatchStream {
+            reader: conn.reader,
+            _writer: conn.writer,
+        },
+    ))
+}
+
+pub async fn attach(
+    paths: &ServedPaths,
+    name: &str,
+    cols: Option<u16>,
+    rows: Option<u16>,
+) -> Result<AttachSession> {
+    let mut conn = ClientConnection::connect(paths).await?;
+    let data = match conn
+        .rpc(
+            "attach",
+            json!({ "name": name, "cols": cols, "rows": rows }),
+        )
+        .await
+    {
+        Ok(data) => data,
+        Err(RpcError::Protocol(error)) if error.code == "attach_crash_loop" => {
+            #[derive(Deserialize)]
+            struct CrashDetails {
+                name: String,
+                recent_failures: u32,
+                window_seconds: u64,
+                latest_log: Option<String>,
+            }
+            if let Some(details) = error.details {
+                if let Ok(parsed) = serde_json::from_value::<CrashDetails>(details) {
+                    return Err(AttachUnavailable {
+                        name: parsed.name,
+                        recent_failures: parsed.recent_failures,
+                        window_seconds: parsed.window_seconds,
+                        latest_log: parsed.latest_log.map(PathBuf::from),
+                    }
+                    .into());
+                }
+            }
+            bail!("attach: {}", error.message);
+        }
+        Err(RpcError::Protocol(error)) => bail!("attach: {}", error.message),
+        Err(RpcError::Transport(error)) => return Err(error),
+    };
+    let info: AttachOkData = serde_json::from_value(data).context("decode attach response")?;
+    Ok(AttachSession {
+        info,
+        reader: conn.reader,
+        writer: conn.writer,
+    })
+}
+
+pub async fn resolve_name(
+    paths: &ServedPaths,
+    name: Option<String>,
     directory: &Path,
 ) -> Result<String> {
+    if let Some(name) = name {
+        return Ok(name);
+    }
+    let directory = fs::canonicalize(directory).context("canonicalize current directory")?;
+    let services = list(paths).await?;
+    service_name_for_directory(&services, &directory)
+}
+
+fn decode_service_data(data: Value) -> Result<Service> {
+    #[derive(Deserialize)]
+    struct ServiceData {
+        service: Service,
+    }
+    let parsed: ServiceData = serde_json::from_value(data).context("decode service response")?;
+    Ok(parsed.service)
+}
+
+pub(crate) fn service_name_for_directory(services: &[Service], directory: &Path) -> Result<String> {
     let names = services
         .iter()
         .filter(|service| Path::new(&service.directory) == directory)
@@ -134,33 +485,20 @@ pub(crate) fn unique_service_name_for_directory(
     }
 }
 
-pub fn target(name: Option<String>, directory: std::path::PathBuf) -> Target {
-    name.map(Target::Name)
-        .unwrap_or_else(|| Target::Directory(directory.display().to_string()))
-}
-
-pub async fn expect_ok(paths: &ServedPaths, command: Request) -> Result<()> {
-    match request(paths, command).await? {
-        Response::Ok => Ok(()),
-        Response::Error { message } => bail!("{message}"),
-        response => bail!("unexpected manager response: {response:?}"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::ServiceState;
+    use crate::{config::RestartPolicy, protocol::ServiceState};
 
-    fn service(directory: &str, name: &str) -> ServiceInfo {
-        ServiceInfo {
-            config_file: None,
+    fn service(directory: &str, name: &str) -> Service {
+        Service {
+            config_file: Some(format!("{directory}/.served.json5")),
             name: name.to_owned(),
             directory: directory.to_owned(),
             state: ServiceState::Running,
             pid: Some(42),
             tty: true,
-            restart: "never".to_owned(),
+            restart: RestartPolicy::Never,
             persist_logs: false,
             attach_active: false,
             output_tail: String::new(),

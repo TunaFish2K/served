@@ -6,7 +6,7 @@ use tokio::task::JoinHandle;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::protocol::{ServiceInfo, ServiceState};
+use crate::protocol::{Service, ServiceState, WatchEvent};
 
 pub(super) fn is_help_key(key: KeyCode) -> bool {
     matches!(key, KeyCode::Char('?' | '？'))
@@ -121,7 +121,7 @@ fn is_subsequence(needle: &str, haystack: &str) -> bool {
     true
 }
 
-fn match_service(service: &ServiceInfo, query: &str) -> Option<u8> {
+fn match_service(service: &Service, query: &str) -> Option<u8> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return Some(0);
@@ -450,7 +450,7 @@ pub(super) enum Intent {
 
 #[derive(Default)]
 pub(super) struct MainUi {
-    pub(super) services: Vec<ServiceInfo>,
+    pub(super) services: Vec<Service>,
     pub(super) selected: usize,
     pub(super) list_scroll: usize,
     pub(super) search: String,
@@ -469,14 +469,37 @@ pub(super) struct MainUi {
 }
 
 impl MainUi {
-    pub(super) fn complete_refresh(&mut self, result: Result<crate::protocol::Response>) {
+    pub(super) fn complete_refresh(&mut self, result: Result<Vec<Service>>) {
         self.initial_loading = false;
         match result {
-            Ok(crate::protocol::Response::Services { services }) => self.refresh(services),
-            Ok(response) => {
-                self.unavailable = Some(format!("unexpected manager response: {response:?}"));
-            }
+            Ok(services) => self.refresh(services),
             Err(error) => self.unavailable = Some(error.to_string()),
+        }
+    }
+
+    pub(super) fn apply_watch_event(&mut self, event: WatchEvent) {
+        match event {
+            WatchEvent::ServiceUpdated { service } => {
+                let mut next = self.services.clone();
+                if let Some(existing) = next.iter_mut().find(|item| item.name == service.name) {
+                    *existing = service;
+                } else {
+                    next.push(service);
+                    next.sort_by(|left, right| left.name.cmp(&right.name));
+                }
+                self.initial_loading = false;
+                self.refresh(next);
+            }
+            WatchEvent::ServiceRemoved { name } => {
+                let mut next = self.services.clone();
+                next.retain(|item| item.name != name);
+                self.initial_loading = false;
+                self.refresh(next);
+            }
+            WatchEvent::ManagerClosing { reason } => {
+                self.initial_loading = false;
+                self.unavailable = Some(format!("manager closing ({reason:?}); reconnecting"));
+            }
         }
     }
 
@@ -529,14 +552,14 @@ impl MainUi {
         matched.into_iter().map(|(index, _)| index).collect()
     }
 
-    pub(super) fn visible_service(&self, visible_index: usize) -> Option<&ServiceInfo> {
+    pub(super) fn visible_service(&self, visible_index: usize) -> Option<&Service> {
         let visible = self.visible_indices();
         visible
             .get(visible_index)
             .and_then(|&index| self.services.get(index))
     }
 
-    pub(super) fn selected_service(&self) -> Option<&ServiceInfo> {
+    pub(super) fn selected_service(&self) -> Option<&Service> {
         if !matches!(self.page, Page::Services) {
             if let Some(service) = self
                 .active_service
@@ -577,7 +600,7 @@ impl MainUi {
         self.clamp_list_scroll(visible.len(), rows);
     }
 
-    pub(super) fn refresh(&mut self, services: Vec<ServiceInfo>) {
+    pub(super) fn refresh(&mut self, services: Vec<Service>) {
         let on_subpage = !matches!(self.page, Page::Services);
         let current_name = if on_subpage {
             self.active_service

@@ -152,11 +152,6 @@ Named commands work from any directory.
 > Restart also starts a stopped service.
 > There is no separate service-level reload command.
 
-> Start and stop require a runner with support for these operations.
-> An older runner retained during an upgrade returns an error and is left unchanged.
-> Disable it, then enable it again.
-> This recreation discards in-memory history; persistent logs remain.
-
 **attach**
 
 > Connect directly without opening the management TUI.

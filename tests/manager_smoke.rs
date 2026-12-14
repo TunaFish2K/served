@@ -10,14 +10,19 @@ use std::{
 use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
 use portable_pty::{Child as PtyChild, CommandBuilder, PtySize, native_pty_system};
 use served::{
-    client,
+    client::{self, AttachReader, ClientConnection, RpcError},
+    control_protocol::{self, ControlOp},
     manager::SUPERVISOR_RELINQUISH_EXIT_CODE,
+    ndjson::{CLIENT_MAX_LINE_BYTES, NdjsonReader, SERVER_MAX_LINE_BYTES, write_ndjson},
     paths::ServedPaths,
-    protocol::{Request, Response, ServiceState, Target},
+    protocol::{
+        AttachCloseReason, AttachServerEvent, ClosingReason, EnableKind, ServiceState, WatchEvent,
+        decode_base64,
+    },
 };
 use tempfile::{Builder, TempDir};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::AsyncWriteExt,
     time::{sleep, timeout},
 };
 
@@ -160,10 +165,7 @@ async fn custom_sources_and_shared_workdirs_survive_recovery() {
     for (name, directory) in [("api", &next), ("worker", &project)] {
         wait_for_output_tail(&paths, name, &format!("{}|config", directory.display())).await;
     }
-    let Response::Services { services } = client::request(&paths, Request::List).await.unwrap()
-    else {
-        panic!("list");
-    };
+    let services = client::list(&paths).await.unwrap();
     assert_eq!(services.len(), 2);
     assert_eq!(
         services
@@ -290,10 +292,7 @@ async fn legacy_non_symlink_and_run_artifacts_are_warned_and_ignored_without_aff
     wait_for_output_tail(&paths, "valid-dir", "dir-ok").await;
     wait_for_output_tail(&paths, "valid-file", "file-ok").await;
 
-    let Response::Services { services } = client::request(&paths, Request::List).await.unwrap()
-    else {
-        panic!("list");
-    };
+    let services = client::list(&paths).await.unwrap();
     let names: Vec<_> = services.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(names, vec!["valid-dir", "valid-file"]);
 
@@ -367,16 +366,10 @@ async fn enable_restart_and_disable_a_pipe_service() {
     let _guard = DaemonGuard(daemon);
     wait_for_path(&paths.socket_path()).await;
 
-    let response = client::request(
-        &paths,
-        Request::Enable {
-            file: None,
-            directory: service_dir.display().to_string(),
-        },
-    )
-    .await
-    .expect("enable");
-    assert!(matches!(response, Response::Ok));
+    let services = client::enable(&paths, EnableKind::Directory, &service_dir)
+        .await
+        .expect("enable");
+    assert_eq!(services.name, "smoke");
     wait_for_state(&paths, "smoke", ServiceState::Running).await;
 
     let duplicate_dir = root.path().join("duplicate");
@@ -392,15 +385,9 @@ async fn enable_restart_and_disable_a_pipe_service() {
 "#,
     )
     .expect("duplicate config");
-    let duplicate_error = client::request(
-        &paths,
-        Request::Enable {
-            file: None,
-            directory: duplicate_dir.display().to_string(),
-        },
-    )
-    .await
-    .expect_err("duplicate service name must be rejected");
+    let duplicate_error = client::enable(&paths, EnableKind::Directory, &duplicate_dir)
+        .await
+        .expect_err("duplicate service name must be rejected");
     assert!(duplicate_error.to_string().contains("already enabled"));
     assert_eq!(
         fs::read_link(paths.registry_dir().join("smoke")).expect("read enable link"),
@@ -409,48 +396,24 @@ async fn enable_restart_and_disable_a_pipe_service() {
 
     let original_config = fs::read(service_dir.join(".served.json5")).expect("read config");
     fs::write(service_dir.join(".served.json5"), "{ invalid json\n").expect("invalid config");
-    let error = client::request(
-        &paths,
-        Request::Restart {
-            target: Target::Name("smoke".to_owned()),
-        },
-    )
-    .await
-    .expect_err("invalid config must reject restart");
+    let error = client::restart(&paths, "smoke")
+        .await
+        .expect_err("invalid config must reject restart");
     assert!(error.to_string().contains("invalid JSON"));
     wait_for_state(&paths, "smoke", ServiceState::Running).await;
     fs::write(service_dir.join(".served.json5"), original_config).expect("restore config");
 
     fs::write(service_dir.join(".env.served"), "SMOKE_PORT=9090\n").expect("new env.served");
-    client::expect_ok(
-        &paths,
-        Request::Restart {
-            target: Target::Name("smoke".to_owned()),
-        },
-    )
-    .await
-    .expect("restart with changed env");
+    client::restart(&paths, "smoke")
+        .await
+        .expect("restart with changed env");
     wait_for_state(&paths, "smoke", ServiceState::Stopped).await;
 
     fs::write(service_dir.join(".env.served"), "SMOKE_PORT=8080\n").expect("restored env.served");
-    client::expect_ok(
-        &paths,
-        Request::Restart {
-            target: Target::Name("smoke".to_owned()),
-        },
-    )
-    .await
-    .expect("restart");
+    client::restart(&paths, "smoke").await.expect("restart");
     wait_for_state(&paths, "smoke", ServiceState::Running).await;
 
-    client::expect_ok(
-        &paths,
-        Request::Disable {
-            target: Target::Name("smoke".to_owned()),
-        },
-    )
-    .await
-    .expect("disable");
+    client::disable(&paths, "smoke").await.expect("disable");
     assert!(!paths.registry_dir().join("smoke").exists());
 }
 
@@ -506,28 +469,17 @@ async fn persistent_and_memory_history_survive_service_restarts() {
     wait_for_path(&paths.socket_path()).await;
 
     for directory in [&persistent_dir, &memory_dir] {
-        client::expect_ok(
-            &paths,
-            Request::Enable {
-                file: None,
-                directory: directory.display().to_string(),
-            },
-        )
-        .await
-        .expect("enable history service");
+        client::enable(&paths, EnableKind::Directory, directory)
+            .await
+            .expect("enable history service");
     }
     wait_for_state(&paths, "persistent", ServiceState::Stopped).await;
     wait_for_state(&paths, "memory", ServiceState::Stopped).await;
 
     for name in ["persistent", "memory"] {
-        client::expect_ok(
-            &paths,
-            Request::Restart {
-                target: Target::Name(name.to_owned()),
-            },
-        )
-        .await
-        .expect("restart history service");
+        client::restart(&paths, name)
+            .await
+            .expect("restart history service");
         wait_for_state(&paths, name, ServiceState::Stopped).await;
     }
 
@@ -541,7 +493,7 @@ async fn persistent_and_memory_history_survive_service_restarts() {
         paths
             .logs_dir()
             .join("persistent")
-            .join(&persistent_archive.id)
+            .join(&persistent_archive.run_id)
             .is_file()
     );
     assert_eq!(
@@ -560,7 +512,7 @@ async fn persistent_and_memory_history_survive_service_restarts() {
             & 0o777,
         0o600
     );
-    let persistent_output = read_history(&paths, "persistent", &persistent_archive.id, 4).await;
+    let persistent_output = read_history(&paths, "persistent", &persistent_archive.run_id, 4).await;
     assert!(persistent_output.contains("persistent-output"));
     assert!(
         paths
@@ -578,12 +530,12 @@ async fn persistent_and_memory_history_survive_service_restarts() {
         .expect("memory archive");
     assert_eq!(memory_archive.bytes, 64 * 1024);
     assert!(!paths.logs_dir().join("memory").exists());
-    let memory_output = read_history(&paths, "memory", &memory_archive.id, 4).await;
+    let memory_output = read_history(&paths, "memory", &memory_archive.run_id, 4).await;
     assert!(memory_output.contains("memory-output"));
 
     let persistent_stdout = Command::new(env!("CARGO_BIN_EXE_served"))
         .args(["history", "persistent", "--run"])
-        .arg(&persistent_archive.id)
+        .arg(&persistent_archive.run_id)
         .arg("--stdout")
         .env("HOME", &home)
         .output()
@@ -593,7 +545,7 @@ async fn persistent_and_memory_history_survive_service_restarts() {
 
     let memory_stdout = Command::new(env!("CARGO_BIN_EXE_served"))
         .args(["history", "memory", "--run"])
-        .arg(&memory_archive.id)
+        .arg(&memory_archive.run_id)
         .arg("--stdout")
         .env("HOME", &home)
         .output()
@@ -605,7 +557,7 @@ async fn persistent_and_memory_history_survive_service_restarts() {
 
     let memory_json = Command::new(env!("CARGO_BIN_EXE_served"))
         .args(["history", "memory", "--run"])
-        .arg(&memory_archive.id)
+        .arg(&memory_archive.run_id)
         .arg("--json")
         .env("HOME", &home)
         .output()
@@ -614,7 +566,7 @@ async fn persistent_and_memory_history_survive_service_restarts() {
     let memory_json: serde_json::Value =
         serde_json::from_slice(&memory_json.stdout).expect("parse history JSON");
     assert_eq!(memory_json["service"], "memory");
-    assert_eq!(memory_json["id"], memory_archive.id);
+    assert_eq!(memory_json["id"], memory_archive.run_id);
     assert_eq!(memory_json["current"], false);
     assert_eq!(memory_json["persisted"], false);
     assert_eq!(memory_json["raw_bytes"], 64 * 1024);
@@ -630,14 +582,9 @@ async fn persistent_and_memory_history_survive_service_restarts() {
     assert!(!paths.logs_dir().join("memory").exists());
 
     for name in ["persistent", "memory"] {
-        client::expect_ok(
-            &paths,
-            Request::Disable {
-                target: Target::Name(name.to_owned()),
-            },
-        )
-        .await
-        .expect("disable history service");
+        client::disable(&paths, name)
+            .await
+            .expect("disable history service");
     }
 }
 
@@ -688,15 +635,9 @@ async fn crash_loop_attach_reports_only_a_persisted_latest_log() {
     wait_for_path(&paths.socket_path()).await;
 
     for directory in [&persistent_dir, &memory_dir] {
-        client::expect_ok(
-            &paths,
-            Request::Enable {
-                file: None,
-                directory: directory.display().to_string(),
-            },
-        )
-        .await
-        .expect("enable crash service");
+        client::enable(&paths, EnableKind::Directory, directory)
+            .await
+            .expect("enable crash service");
     }
 
     let persistent = wait_for_attach_unavailable(&paths, "persistent-crash").await;
@@ -732,14 +673,9 @@ async fn crash_loop_attach_reports_only_a_persisted_latest_log() {
     assert!(!paths.logs_dir().join("memory-crash/latest.log").exists());
 
     for name in ["persistent-crash", "memory-crash"] {
-        client::expect_ok(
-            &paths,
-            Request::Disable {
-                target: Target::Name(name.to_owned()),
-            },
-        )
-        .await
-        .expect("disable crash service");
+        client::disable(&paths, name)
+            .await
+            .expect("disable crash service");
     }
 }
 
@@ -780,33 +716,24 @@ async fn pty_service_accepts_one_attach_session() {
         .expect("spawn manager");
     let _guard = DaemonGuard(daemon);
     wait_for_path(&paths.socket_path()).await;
-    client::expect_ok(
-        &paths,
-        Request::Enable {
-            file: None,
-            directory: service_dir.display().to_string(),
-        },
-    )
-    .await
-    .expect("enable");
+    client::enable(&paths, EnableKind::Directory, &service_dir)
+        .await
+        .expect("enable");
     wait_for_state(&paths, "pty-smoke", ServiceState::Running).await;
     wait_for_output_tail(&paths, "pty-smoke", "cache-57").await;
-    let session = client::attach(&paths, "pty-smoke".to_owned())
+    let session = client::attach(&paths, "pty-smoke", None, None)
         .await
         .expect("attach");
-    let mut resize_control = client::open_resize_control(&paths)
-        .await
-        .expect("open resize control");
-    client::send_resize(&mut resize_control, "pty-smoke", &session.token, 120, 40)
-        .await
-        .expect("resize PTY");
-    let mut stream = session.stream;
-    stream
-        .write_all(b"hello\n")
+    assert!(session.info.tty);
+    assert!(session.info.writable);
+    let (_, mut reader, mut writer) = session.split();
+    writer.send_resize(120, 40).await.expect("resize PTY");
+    writer
+        .send_input(b"hello\n")
         .await
         .expect("write attach input");
-    let output = read_until(&mut stream, b"reply:hello").await;
-    let second_attach = client::attach(&paths, "pty-smoke".to_owned()).await;
+    let output = read_until_attach(&mut reader, b"reply:hello").await;
+    let second_attach = client::attach(&paths, "pty-smoke", None, None).await;
     assert!(second_attach.is_err(), "second attach must be rejected");
     let output = String::from_utf8_lossy(&output);
     assert!(output.contains("cache-10"));
@@ -814,15 +741,9 @@ async fn pty_service_accepts_one_attach_session() {
     assert!(!output.contains("cache-09"));
     assert!(output.contains("40 120"));
     assert!(output.contains("reply:hello"));
-    drop(stream);
-    client::expect_ok(
-        &paths,
-        Request::Disable {
-            target: Target::Name("pty-smoke".to_owned()),
-        },
-    )
-    .await
-    .expect("disable");
+    drop(reader);
+    drop(writer);
+    client::disable(&paths, "pty-smoke").await.expect("disable");
 }
 
 #[tokio::test]
@@ -861,37 +782,33 @@ async fn pipe_service_supports_multiple_readonly_attach_sessions() {
         .expect("spawn manager");
     let _guard = DaemonGuard(daemon);
     wait_for_path(&paths.socket_path()).await;
-    client::expect_ok(
-        &paths,
-        Request::Enable {
-            file: None,
-            directory: service_dir.display().to_string(),
-        },
-    )
-    .await
-    .expect("enable");
+    client::enable(&paths, EnableKind::Directory, &service_dir)
+        .await
+        .expect("enable");
     wait_for_state(&paths, "pipe-attach", ServiceState::Running).await;
     wait_for_output_tail(&paths, "pipe-attach", "pipe-cache-57").await;
 
-    let first_session = client::attach(&paths, "pipe-attach".to_owned())
+    let first_session = client::attach(&paths, "pipe-attach", None, None)
         .await
         .expect("first read-only attach");
-    let second_session = client::attach(&paths, "pipe-attach".to_owned())
+    assert!(!first_session.info.tty);
+    assert!(!first_session.info.writable);
+    let second_session = client::attach(&paths, "pipe-attach", None, None)
         .await
         .expect("second read-only attach");
-    let mut first = first_session.stream;
-    let mut second = second_session.stream;
-    first
-        .write_all(b"ignored input\n")
+    let (_, mut first_reader, mut first_writer) = first_session.split();
+    let (_, mut second_reader, mut second_writer) = second_session.split();
+    first_writer
+        .send_input(b"ignored input\n")
         .await
         .expect("write ignored input");
-    second
-        .write_all(b"ignored input\n")
+    second_writer
+        .send_input(b"ignored input\n")
         .await
         .expect("write ignored input");
 
-    let first_output = read_until(&mut first, b"pipe-live").await;
-    let second_output = read_until(&mut second, b"pipe-live").await;
+    let first_output = read_until_attach(&mut first_reader, b"pipe-live").await;
+    let second_output = read_until_attach(&mut second_reader, b"pipe-live").await;
     assert!(
         first_output
             .windows(b"pipe-cache-10".len())
@@ -933,17 +850,14 @@ async fn pipe_service_supports_multiple_readonly_attach_sessions() {
             .any(|window| window == b"pipe-live")
     );
 
-    drop(first);
-    drop(second);
+    drop(first_reader);
+    drop(first_writer);
+    drop(second_reader);
+    drop(second_writer);
     wait_for_attach_state(&paths, "pipe-attach", false).await;
-    client::expect_ok(
-        &paths,
-        Request::Disable {
-            target: Target::Name("pipe-attach".to_owned()),
-        },
-    )
-    .await
-    .expect("disable");
+    client::disable(&paths, "pipe-attach")
+        .await
+        .expect("disable");
 }
 
 #[tokio::test]
@@ -981,15 +895,9 @@ async fn process_group_stops_pipe_descendants() {
         .expect("spawn manager");
     let _guard = DaemonGuard(daemon);
     wait_for_path(&paths.socket_path()).await;
-    client::expect_ok(
-        &paths,
-        Request::Enable {
-            file: None,
-            directory: service_dir.display().to_string(),
-        },
-    )
-    .await
-    .expect("enable");
+    client::enable(&paths, EnableKind::Directory, &service_dir)
+        .await
+        .expect("enable");
     wait_for_state(&paths, "pipe-group", ServiceState::Running).await;
 
     let child_path = service_dir.join("child.pid");
@@ -1000,14 +908,9 @@ async fn process_group_stops_pipe_descendants() {
         .expect("parse child pid");
     wait_for_process(child_pid).await;
 
-    client::expect_ok(
-        &paths,
-        Request::Disable {
-            target: Target::Name("pipe-group".to_owned()),
-        },
-    )
-    .await
-    .expect("disable");
+    client::disable(&paths, "pipe-group")
+        .await
+        .expect("disable");
     wait_for_process_exit(child_pid).await;
 }
 
@@ -1046,15 +949,9 @@ async fn process_group_stops_pty_descendants() {
         .expect("spawn manager");
     let _guard = DaemonGuard(daemon);
     wait_for_path(&paths.socket_path()).await;
-    client::expect_ok(
-        &paths,
-        Request::Enable {
-            file: None,
-            directory: service_dir.display().to_string(),
-        },
-    )
-    .await
-    .expect("enable");
+    client::enable(&paths, EnableKind::Directory, &service_dir)
+        .await
+        .expect("enable");
     wait_for_state(&paths, "pty-group", ServiceState::Running).await;
 
     let child_path = service_dir.join("child.pid");
@@ -1065,14 +962,7 @@ async fn process_group_stops_pty_descendants() {
         .expect("parse child pid");
     wait_for_process(child_pid).await;
 
-    client::expect_ok(
-        &paths,
-        Request::Disable {
-            target: Target::Name("pty-group".to_owned()),
-        },
-    )
-    .await
-    .expect("disable");
+    client::disable(&paths, "pty-group").await.expect("disable");
     wait_for_process_exit(child_pid).await;
 }
 
@@ -1111,25 +1001,14 @@ async fn bounded_output_keeps_disable_responsive() {
         .expect("spawn manager");
     let _guard = DaemonGuard(daemon);
     wait_for_path(&paths.socket_path()).await;
-    client::expect_ok(
-        &paths,
-        Request::Enable {
-            file: None,
-            directory: service_dir.display().to_string(),
-        },
-    )
-    .await
-    .expect("enable");
+    client::enable(&paths, EnableKind::Directory, &service_dir)
+        .await
+        .expect("enable");
     wait_for_state(&paths, "output-flood", ServiceState::Running).await;
 
     timeout(
         Duration::from_secs(3),
-        client::expect_ok(
-            &paths,
-            Request::Disable {
-                target: Target::Name("output-flood".to_owned()),
-            },
-        ),
+        client::disable(&paths, "output-flood"),
     )
     .await
     .expect("disable must not block behind output backpressure")
@@ -1164,17 +1043,40 @@ async fn daemon_uses_fixed_home_paths_and_rejects_duplicate_manager() {
 
     let stream = tokio::net::UnixStream::connect(paths.socket_path())
         .await
-        .expect("connect old protocol client");
-    let mut frame = served::protocol::framed(stream);
-    served::protocol::send_json(&mut frame, &Request::Hello { version: 3 })
-        .await
-        .expect("send old protocol hello");
-    let response = served::protocol::receive_json::<Response>(&mut frame)
+        .expect("connect incompatible protocol client");
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = NdjsonReader::new(read_half);
+    write_ndjson(
+        &mut write_half,
+        &serde_json::json!({
+            "version": 99,
+            "id": "bad-ver",
+            "op": "hello",
+            "params": { "client": null }
+        }),
+        CLIENT_MAX_LINE_BYTES,
+    )
+    .await
+    .expect("send incompatible protocol hello");
+    let response = reader
+        .read_object(SERVER_MAX_LINE_BYTES)
         .await
         .expect("receive protocol rejection");
+    assert_eq!(response["ok"], false);
+    assert_eq!(response["reply_to"], "bad-ver");
+    assert_eq!(response["error"]["code"], "unsupported_version");
+
+    // Public socket must reject private control ops.
+    let mut conn = ClientConnection::connect(&paths)
+        .await
+        .expect("connect public socket");
+    let unknown_control = conn
+        .rpc("handoff", serde_json::json!({ "executable": "/bin/true" }))
+        .await
+        .expect_err("public socket must reject control ops");
     assert!(matches!(
-        response,
-        Response::Error { message } if message.contains("unsupported protocol version 3")
+        unknown_control,
+        RpcError::Protocol(error) if error.code == "unknown_op"
     ));
 
     let duplicate = Command::new(env!("CARGO_BIN_EXE_served"))
@@ -1187,9 +1089,9 @@ async fn daemon_uses_fixed_home_paths_and_rejects_duplicate_manager() {
     assert!(stderr.contains("manager already running"), "{stderr}");
     assert!(!root.path().join("wrong-runtime/served.sock").exists());
 
-    let invalid_handoff = client::request(
-        &paths,
-        Request::ManagerHandoff {
+    let invalid_handoff = control_protocol::request(
+        &paths.control_socket_path(),
+        ControlOp::Handoff {
             executable: "relative/served".to_owned(),
         },
     )
@@ -1232,15 +1134,9 @@ async fn manager_crash_keeps_runner_and_service_alive_for_adoption() {
         .spawn()
         .expect("spawn first manager");
     wait_for_path(&paths.socket_path()).await;
-    client::expect_ok(
-        &paths,
-        Request::Enable {
-            file: None,
-            directory: service_dir.display().to_string(),
-        },
-    )
-    .await
-    .expect("enable survivor");
+    client::enable(&paths, EnableKind::Directory, &service_dir)
+        .await
+        .expect("enable survivor");
     wait_for_state(&paths, "survivor", ServiceState::Running).await;
     wait_for_path(&paths.runner_socket("survivor")).await;
     let first_pid = service_pid(&paths, "survivor").await;
@@ -1259,26 +1155,22 @@ async fn manager_crash_keeps_runner_and_service_alive_for_adoption() {
     assert_eq!(service_pid(&paths, "survivor").await, first_pid);
     wait_for_output_tail(&paths, "survivor", "survivor-live").await;
 
-    let session = client::attach(&paths, "survivor".to_owned())
+    let session = client::attach(&paths, "survivor", None, None)
         .await
         .expect("attach after manager recovery");
-    let mut stream = session.stream;
-    let output = read_until(&mut stream, b"survivor-live").await;
+    let (_, mut reader, _writer) = session.split();
+    let output = read_until_attach(&mut reader, b"survivor-live").await;
     assert!(
         output
             .windows(b"survivor-live".len())
             .any(|window| window == b"survivor-live")
     );
-    drop(stream);
+    drop(reader);
+    drop(_writer);
 
-    client::expect_ok(
-        &paths,
-        Request::Disable {
-            target: Target::Name("survivor".to_owned()),
-        },
-    )
-    .await
-    .expect("disable survivor");
+    client::disable(&paths, "survivor")
+        .await
+        .expect("disable survivor");
 }
 
 #[tokio::test]
@@ -1315,15 +1207,9 @@ async fn shutdown_stops_runners_after_manager_crash() {
         .spawn()
         .expect("spawn manager");
     wait_for_path(&paths.socket_path()).await;
-    client::expect_ok(
-        &paths,
-        Request::Enable {
-            file: None,
-            directory: service_dir.display().to_string(),
-        },
-    )
-    .await
-    .expect("enable fallback service");
+    client::enable(&paths, EnableKind::Directory, &service_dir)
+        .await
+        .expect("enable fallback service");
     wait_for_state(&paths, "fallback-shutdown", ServiceState::Running).await;
     let pid = service_pid(&paths, "fallback-shutdown").await;
 
@@ -1382,15 +1268,9 @@ async fn manager_handoff_preserves_service_and_shutdown_stops_runners() {
         .spawn()
         .expect("spawn manager");
     wait_for_path(&paths.socket_path()).await;
-    client::expect_ok(
-        &paths,
-        Request::Enable {
-            file: None,
-            directory: service_dir.display().to_string(),
-        },
-    )
-    .await
-    .expect("enable handoff service");
+    client::enable(&paths, EnableKind::Directory, &service_dir)
+        .await
+        .expect("enable handoff service");
     wait_for_state(&paths, "handoff", ServiceState::Running).await;
     let pid_before = service_pid(&paths, "handoff").await;
     fs::remove_file(&first_binary).expect("remove old manager path");
@@ -1454,15 +1334,9 @@ async fn manager_relinquish_preserves_runner_for_a_new_supervisor() {
         .spawn()
         .expect("spawn first manager");
     wait_for_path(&paths.socket_path()).await;
-    client::expect_ok(
-        &paths,
-        Request::Enable {
-            file: None,
-            directory: service_dir.display().to_string(),
-        },
-    )
-    .await
-    .expect("enable relinquish service");
+    client::enable(&paths, EnableKind::Directory, &service_dir)
+        .await
+        .expect("enable relinquish service");
     wait_for_state(&paths, "relinquish", ServiceState::Running).await;
     let service_pid = service_pid(&paths, "relinquish").await;
 
@@ -1535,15 +1409,9 @@ async fn direct_attach_supports_name_and_current_directory() {
         .expect("spawn manager");
     let _guard = DaemonGuard(daemon);
     wait_for_path(&paths.socket_path()).await;
-    client::expect_ok(
-        &paths,
-        Request::Enable {
-            file: None,
-            directory: service_dir.display().to_string(),
-        },
-    )
-    .await
-    .expect("enable");
+    client::enable(&paths, EnableKind::Directory, &service_dir)
+        .await
+        .expect("enable");
     wait_for_state(&paths, "direct-attach", ServiceState::Running).await;
 
     run_direct_attach(&paths, &service_dir, Some("direct-attach"));
@@ -1551,14 +1419,9 @@ async fn direct_attach_supports_name_and_current_directory() {
     run_direct_attach(&paths, &service_dir, None);
     wait_for_state(&paths, "direct-attach", ServiceState::Running).await;
 
-    client::expect_ok(
-        &paths,
-        Request::Disable {
-            target: Target::Name("direct-attach".to_owned()),
-        },
-    )
-    .await
-    .expect("disable");
+    client::disable(&paths, "direct-attach")
+        .await
+        .expect("disable");
 }
 
 fn run_direct_attach(paths: &ServedPaths, directory: &Path, name: Option<&str>) {
@@ -1633,23 +1496,22 @@ fn run_direct_attach(paths: &ServedPaths, directory: &Path, name: Option<&str>) 
     );
 }
 
-async fn read_until<R>(stream: &mut R, needle: &[u8]) -> Vec<u8>
-where
-    R: tokio::io::AsyncRead + Unpin,
-{
+async fn read_until_attach(reader: &mut AttachReader, needle: &[u8]) -> Vec<u8> {
     timeout(Duration::from_secs(3), async {
         let mut output = Vec::new();
-        let mut buffer = [0_u8; 1024];
-        loop {
-            let count = stream.read(&mut buffer).await.expect("read attach output");
-            if count == 0 {
-                return output;
-            }
-            output.extend_from_slice(&buffer[..count]);
-            if output.windows(needle.len()).any(|window| window == needle) {
-                return output;
+        while let Some(event) = reader.next_event().await.expect("read attach event") {
+            match event {
+                AttachServerEvent::AttachOutput { chunk } => {
+                    let bytes = decode_base64(&chunk).expect("decode attach output");
+                    output.extend_from_slice(&bytes);
+                    if output.windows(needle.len()).any(|window| window == needle) {
+                        return output;
+                    }
+                }
+                AttachServerEvent::AttachClosed { .. } => return output,
             }
         }
+        output
     })
     .await
     .expect("attach output timeout")
@@ -1667,56 +1529,34 @@ fn wait_for_pty_child(child: &mut Box<dyn PtyChild + Send + Sync>) -> portable_p
 }
 
 async fn history_records(paths: &ServedPaths, name: &str) -> Vec<served::protocol::HistoryRecord> {
-    let response = client::request(
-        paths,
-        Request::HistoryList {
-            target: Target::Name(name.to_owned()),
-        },
-    )
-    .await
-    .expect("history list");
-    let Response::HistoryList { records, .. } = response else {
-        panic!("unexpected history list response");
-    };
-    records
+    client::history_list(paths, name)
+        .await
+        .expect("history list")
+        .1
 }
 
 async fn read_history(paths: &ServedPaths, name: &str, id: &str, limit: u32) -> String {
     let mut offset = 0_u64;
     let mut content = String::new();
     loop {
-        let response = client::request(
-            paths,
-            Request::HistoryChunk {
-                target: Target::Name(name.to_owned()),
-                id: id.to_owned(),
-                offset,
-                limit,
-            },
-        )
-        .await
-        .expect("history chunk");
-        let Response::HistoryChunk {
-            next_offset,
-            eof,
-            content: chunk,
-            ..
-        } = response
-        else {
-            panic!("unexpected history chunk response");
-        };
-        content.push_str(&chunk);
-        if eof {
+        let chunk = client::history_chunk(paths, name, id, offset, limit)
+            .await
+            .expect("history chunk");
+        content.push_str(&chunk.content);
+        if chunk.eof {
             return content;
         }
-        assert!(next_offset > offset, "history reader must make progress");
-        offset = next_offset;
+        assert!(
+            chunk.next_offset > offset,
+            "history reader must make progress"
+        );
+        offset = chunk.next_offset;
     }
 }
 
 async fn wait_for_attach_unavailable(paths: &ServedPaths, name: &str) -> client::AttachUnavailable {
     for _ in 0..250 {
-        match client::attach(paths, name.to_owned()).await {
+        match client::attach(paths, name, None, None).await {
             Ok(session) => drop(session),
             Err(error) => {
                 if let Some(unavailable) = error.downcast_ref::<client::AttachUnavailable>() {
@@ -1799,7 +1639,7 @@ fn test_root() -> TempDir {
 
 async fn wait_for_state(paths: &ServedPaths, name: &str, expected: ServiceState) {
     for _ in 0..100 {
-        if let Ok(Response::Services { services }) = client::request(paths, Request::List).await {
+        if let Ok(services) = client::list(paths).await {
             if services
                 .iter()
                 .any(|service| service.name == name && same_state(&service.state, &expected))
@@ -1814,7 +1654,7 @@ async fn wait_for_state(paths: &ServedPaths, name: &str, expected: ServiceState)
 
 async fn wait_for_output_tail(paths: &ServedPaths, name: &str, needle: &str) {
     for _ in 0..100 {
-        if let Ok(Response::Services { services }) = client::request(paths, Request::List).await {
+        if let Ok(services) = client::list(paths).await {
             if services
                 .iter()
                 .any(|service| service.name == name && service.output_tail.contains(needle))
@@ -1829,7 +1669,7 @@ async fn wait_for_output_tail(paths: &ServedPaths, name: &str, needle: &str) {
 
 async fn service_pid(paths: &ServedPaths, name: &str) -> u32 {
     for _ in 0..100 {
-        if let Ok(Response::Services { services }) = client::request(paths, Request::List).await {
+        if let Ok(services) = client::list(paths).await {
             if let Some(pid) = services
                 .iter()
                 .find(|service| service.name == name)
@@ -1845,7 +1685,7 @@ async fn service_pid(paths: &ServedPaths, name: &str) -> u32 {
 
 async fn wait_for_attach_state(paths: &ServedPaths, name: &str, expected: bool) {
     for _ in 0..100 {
-        if let Ok(Response::Services { services }) = client::request(paths, Request::List).await {
+        if let Ok(services) = client::list(paths).await {
             if services
                 .iter()
                 .any(|service| service.name == name && service.attach_active == expected)
@@ -1969,8 +1809,11 @@ async fn start_stop_preserve_registration_history_and_reload_only_when_stopped()
         h.ok(&["enable"]);
         wait_for_output_tail(&h.paths, "api", "first-run").await;
         let original = h.status("api").await;
-        let mut attach = client::attach(&h.paths, "api".to_owned()).await.unwrap();
-        read_until(&mut attach.stream, b"first-run").await;
+        let (_, mut attach_reader, _attach_writer) = client::attach(&h.paths, "api", None, None)
+            .await
+            .unwrap()
+            .split();
+        read_until_attach(&mut attach_reader, b"first-run").await;
         fs::write(h.directory.join(".served.json5"), "invalid JSON5").unwrap();
         h.ok(&["start"]); // Running start must not read invalid config or replace the PID.
         assert_eq!(h.status("api").await.pid, original.pid);
@@ -1978,11 +1821,17 @@ async fn start_stop_preserve_registration_history_and_reload_only_when_stopped()
         h.ok(&["stop", "api"]);
         h.assert_stopped("api").await;
         wait_for_process_exit(original.pid.unwrap()).await;
-        let mut tail = Vec::new();
-        timeout(Duration::from_secs(3), attach.stream.read_to_end(&mut tail))
-            .await
-            .unwrap()
-            .unwrap();
+        let close_reason = timeout(Duration::from_secs(3), async {
+            while let Some(event) = attach_reader.next_event().await.unwrap() {
+                if let AttachServerEvent::AttachClosed { reason, .. } = event {
+                    return reason;
+                }
+            }
+            panic!("expected attach_closed after service stop");
+        })
+        .await
+        .unwrap();
+        assert_eq!(close_reason, AttachCloseReason::Eof);
         assert!(h.paths.registry_dir().join("api").exists());
         assert!(
             read_history(&h.paths, "api", "latest", 1024)
@@ -2066,10 +1915,7 @@ async fn stopped_services_survive_adoption_and_all_services_return_after_shutdow
     h.shutdown().await;
     h.daemon = DaemonGuard(LifecycleHarness::spawn(&h.home));
     wait_for_state(&h.paths, "api", ServiceState::Running).await;
-    let Response::Services { services } = client::request(&h.paths, Request::List).await.unwrap()
-    else {
-        panic!("list")
-    };
+    let services = client::list(&h.paths).await.unwrap();
     assert_eq!(services.len(), 2);
     assert_eq!(services[0].name, "api");
     assert_eq!(services[1].name, "worker");
@@ -2305,12 +2151,7 @@ async fn tui_menu_drives_lifecycle_and_returns_from_attach() {
     // Close content and history, confirm disable from the original action menu.
     send(b"qqdj\r");
     wait_text("No services.");
-    let Response::Services { services } = client::request(&harness.paths, Request::List)
-        .await
-        .unwrap()
-    else {
-        panic!("list response");
-    };
+    let services = client::list(&harness.paths).await.unwrap();
     assert!(services.is_empty());
     send(b"q");
     assert!(wait_for_pty_child(&mut child.0).success());
@@ -2510,5 +2351,421 @@ async fn no_new_privileges_defaults_true_and_allows_per_service_opt_out() {
         wait_for_output_tail(&h.paths, name, "NoNewPrivs:\t0").await;
         h.ok(&["disable", name]);
     }
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn public_protocol_v1_watch_streams_updates_removals_coalescing_and_closing() {
+    let mut h = LifecycleHarness::new().await;
+    h.config(false, "printf 'watch-live\\n'; exec sleep 60", "never");
+
+    let (snapshot, mut watcher) = client::watch(&h.paths).await.expect("subscribe watch");
+    assert!(snapshot.is_empty());
+
+    // Open a slow raw watch subscriber that does not drain immediately.
+    let slow_stream = tokio::net::UnixStream::connect(h.paths.socket_path())
+        .await
+        .expect("connect slow watcher");
+    let (slow_read, mut slow_write) = slow_stream.into_split();
+    let mut slow_reader = NdjsonReader::new(slow_read);
+    write_ndjson(
+        &mut slow_write,
+        &serde_json::json!({
+            "version": 1,
+            "id": "s-hello",
+            "op": "hello",
+            "params": { "client": null }
+        }),
+        CLIENT_MAX_LINE_BYTES,
+    )
+    .await
+    .unwrap();
+    let hello_resp = slow_reader
+        .read_object(SERVER_MAX_LINE_BYTES)
+        .await
+        .unwrap();
+    assert_eq!(hello_resp["ok"], true);
+    write_ndjson(
+        &mut slow_write,
+        &serde_json::json!({
+            "version": 1,
+            "id": "s-watch",
+            "op": "watch",
+            "params": null
+        }),
+        CLIENT_MAX_LINE_BYTES,
+    )
+    .await
+    .unwrap();
+    let watch_resp = slow_reader
+        .read_object(SERVER_MAX_LINE_BYTES)
+        .await
+        .unwrap();
+    assert_eq!(watch_resp["ok"], true);
+    assert_eq!(watch_resp["data"]["services"], serde_json::json!([]));
+
+    // Trigger lifecycle transitions while slow watcher is not reading.
+    client::enable(&h.paths, EnableKind::Directory, &h.directory)
+        .await
+        .expect("enable watched service");
+    timeout(Duration::from_secs(5), async {
+        loop {
+            match watcher.next_event().await.unwrap() {
+                Some(WatchEvent::ServiceUpdated { service })
+                    if service.name == "api"
+                        && service.state == ServiceState::Running
+                        && service.output_tail.contains("watch-live") =>
+                {
+                    assert_eq!(
+                        service.config_file.as_deref(),
+                        h.directory.join(".served.json5").to_str()
+                    );
+                    break;
+                }
+                Some(_) => continue,
+                None => panic!("watch stream closed unexpectedly"),
+            }
+        }
+    })
+    .await
+    .expect("receive watch service_updated");
+
+    // Any client packet during Watch mode must return invalid_state and close.
+    write_ndjson(
+        &mut slow_write,
+        &serde_json::json!({
+            "version": 1,
+            "id": "bad-in-watch",
+            "op": "list",
+            "params": null
+        }),
+        CLIENT_MAX_LINE_BYTES,
+    )
+    .await
+    .unwrap();
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let msg = slow_reader
+                .read_object(SERVER_MAX_LINE_BYTES)
+                .await
+                .expect("read until invalid_state response");
+            if msg.get("reply_to").and_then(serde_json::Value::as_str) == Some("bad-in-watch") {
+                assert_eq!(msg["ok"], false);
+                assert_eq!(msg["error"]["code"], "invalid_state");
+                break;
+            }
+        }
+    })
+    .await
+    .expect("invalid_state response in watch mode");
+
+    // Handoff must notify active watchers with manager_closing(handoff).
+    h.ok(&["daemon", "--handoff"]);
+    timeout(Duration::from_secs(5), async {
+        loop {
+            match watcher.next_event().await.unwrap() {
+                Some(WatchEvent::ManagerClosing {
+                    reason: ClosingReason::Handoff,
+                }) => break,
+                Some(_) => continue,
+                None => panic!("expected manager_closing(handoff) before EOF"),
+            }
+        }
+    })
+    .await
+    .expect("receive manager_closing handoff");
+
+    // Re-subscribe after handoff and verify service_removed + shutdown notification.
+    let (snapshot, mut watcher) = client::watch(&h.paths).await.expect("resubscribe watch");
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(snapshot[0].name, "api");
+
+    client::disable(&h.paths, "api")
+        .await
+        .expect("disable watched service");
+    timeout(Duration::from_secs(5), async {
+        loop {
+            match watcher.next_event().await.unwrap() {
+                Some(WatchEvent::ServiceRemoved { name }) if name == "api" => break,
+                Some(_) => continue,
+                None => panic!("watch stream closed before service_removed"),
+            }
+        }
+    })
+    .await
+    .expect("receive watch service_removed");
+
+    h.ok(&["shutdown"]);
+    timeout(Duration::from_secs(5), async {
+        loop {
+            match watcher.next_event().await.unwrap() {
+                Some(WatchEvent::ManagerClosing {
+                    reason: ClosingReason::Shutdown,
+                }) => break,
+                Some(_) => continue,
+                None => panic!("expected manager_closing(shutdown) before EOF"),
+            }
+        }
+    })
+    .await
+    .expect("receive manager_closing shutdown");
+    wait_for_absent(&h.paths.socket_path()).await;
+    h.daemon.0.wait().unwrap();
+}
+
+#[tokio::test]
+async fn public_protocol_v1_attach_inline_resize_detach_and_error_close() {
+    let mut h = LifecycleHarness::new().await;
+    fs::write(
+        h.directory.join(".served.json5"),
+        r#"{
+  name: "api",
+  command: "printf 'attach-proto-ready\\n'; exec sleep 60",
+  tty: true,
+  syncRowsCols: false,
+  restart: "never",
+}"#,
+    )
+    .unwrap();
+
+    // 1. Handshake & state-machine error codes.
+    {
+        let stream = tokio::net::UnixStream::connect(h.paths.socket_path())
+            .await
+            .unwrap();
+        let (read_half, mut write_half) = stream.into_split();
+        let mut reader = NdjsonReader::new(read_half);
+        write_ndjson(
+            &mut write_half,
+            &serde_json::json!({
+                "version": 1,
+                "id": "pre-hello-event",
+                "event": "attach_detach",
+                "data": null
+            }),
+            CLIENT_MAX_LINE_BYTES,
+        )
+        .await
+        .unwrap();
+        let resp = reader.read_object(SERVER_MAX_LINE_BYTES).await.unwrap();
+        assert_eq!(resp["ok"], false);
+        assert_eq!(resp["error"]["code"], "handshake_required");
+        // Connection must be closed after handshake_required.
+        assert!(reader.read_object(SERVER_MAX_LINE_BYTES).await.is_err());
+    }
+
+    {
+        let stream = tokio::net::UnixStream::connect(h.paths.socket_path())
+            .await
+            .unwrap();
+        let (read_half, mut write_half) = stream.into_split();
+        let mut reader = NdjsonReader::new(read_half);
+        write_ndjson(
+            &mut write_half,
+            &serde_json::json!({
+                "version": 1,
+                "id": "h1",
+                "op": "hello",
+                "params": { "client": null }
+            }),
+            CLIENT_MAX_LINE_BYTES,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            reader.read_object(SERVER_MAX_LINE_BYTES).await.unwrap()["ok"],
+            true
+        );
+        // Event packet in Ready state -> invalid_request, connection stays alive.
+        write_ndjson(
+            &mut write_half,
+            &serde_json::json!({
+                "version": 1,
+                "id": "evt-in-ready",
+                "event": "attach_detach",
+                "data": null
+            }),
+            CLIENT_MAX_LINE_BYTES,
+        )
+        .await
+        .unwrap();
+        let resp = reader.read_object(SERVER_MAX_LINE_BYTES).await.unwrap();
+        assert_eq!(resp["ok"], false);
+        assert_eq!(resp["reply_to"], "evt-in-ready");
+        assert_eq!(resp["error"]["code"], "invalid_request");
+        // Connection still usable for list.
+        write_ndjson(
+            &mut write_half,
+            &serde_json::json!({
+                "version": 1,
+                "id": "l1",
+                "op": "list",
+                "params": null
+            }),
+            CLIENT_MAX_LINE_BYTES,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            reader.read_object(SERVER_MAX_LINE_BYTES).await.unwrap()["ok"],
+            true
+        );
+    }
+
+    // 2. get & history_not_found structured error codes.
+    let mut conn = ClientConnection::connect(&h.paths).await.unwrap();
+    let missing = conn
+        .rpc("get", serde_json::json!({ "name": "missing" }))
+        .await
+        .expect_err("get missing must fail");
+    assert!(matches!(
+        missing,
+        RpcError::Protocol(error) if error.code == "service_not_found"
+    ));
+
+    client::enable(&h.paths, EnableKind::Directory, &h.directory)
+        .await
+        .expect("enable api");
+    wait_for_output_tail(&h.paths, "api", "attach-proto-ready").await;
+
+    let service = client::get(&h.paths, "api").await.expect("get api");
+    assert_eq!(service.name, "api");
+    assert_eq!(service.state, ServiceState::Running);
+
+    let invalid_history = conn
+        .rpc(
+            "history_chunk",
+            serde_json::json!({
+                "name": "api",
+                "run_id": "../escape.log",
+                "offset": 0,
+                "limit": 1024
+            }),
+        )
+        .await
+        .expect_err("invalid history run_id must fail");
+    assert!(matches!(
+        invalid_history,
+        RpcError::Protocol(error) if error.code == "invalid_request"
+    ));
+
+    let missing_history = conn
+        .rpc(
+            "history_chunk",
+            serde_json::json!({
+                "name": "api",
+                "run_id": "20260101-000000.log",
+                "offset": 0,
+                "limit": 1024
+            }),
+        )
+        .await
+        .expect_err("missing history run_id must fail");
+    assert!(matches!(
+        missing_history,
+        RpcError::Protocol(error) if error.code == "history_not_found"
+    ));
+
+    // 3. Attach with syncRowsCols=false silently ignores cols/rows + attach_resize, and detach closes cleanly.
+    let session = client::attach(&h.paths, "api", Some(100), Some(30))
+        .await
+        .expect("attach with initial dims");
+    let (_, mut reader, mut writer) = session.split();
+    read_until_attach(&mut reader, b"attach-proto-ready").await;
+    writer.send_resize(110, 35).await.expect("ignored resize");
+    writer.send_detach().await.expect("send attach_detach");
+    let close_reason = timeout(Duration::from_secs(3), async {
+        while let Some(event) = reader.next_event().await.unwrap() {
+            if let AttachServerEvent::AttachClosed { reason, .. } = event {
+                return reason;
+            }
+        }
+        panic!("expected attach_closed(detached)");
+    })
+    .await
+    .unwrap();
+    assert_eq!(close_reason, AttachCloseReason::Detached);
+    wait_for_attach_state(&h.paths, "api", false).await;
+
+    // 4. Client protocol errors in Attach mode always emit attach_closed(error) and close.
+    for bad_packet in [
+        serde_json::json!({
+            "version": 1,
+            "id": "bad-b64",
+            "event": "attach_input",
+            "data": { "chunk": "%%%not-base64%%%" }
+        }),
+        serde_json::json!({
+            "version": 1,
+            "id": "bad-resize",
+            "event": "attach_resize",
+            "data": { "cols": 0, "rows": 24 }
+        }),
+        serde_json::json!({
+            "version": 1,
+            "id": "bad-op",
+            "op": "list",
+            "params": null
+        }),
+    ] {
+        let stream = tokio::net::UnixStream::connect(h.paths.socket_path())
+            .await
+            .unwrap();
+        let (read_half, mut write_half) = stream.into_split();
+        let mut reader = NdjsonReader::new(read_half);
+        write_ndjson(
+            &mut write_half,
+            &serde_json::json!({
+                "version": 1,
+                "id": "h",
+                "op": "hello",
+                "params": { "client": null }
+            }),
+            CLIENT_MAX_LINE_BYTES,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            reader.read_object(SERVER_MAX_LINE_BYTES).await.unwrap()["ok"],
+            true
+        );
+        write_ndjson(
+            &mut write_half,
+            &serde_json::json!({
+                "version": 1,
+                "id": "a",
+                "op": "attach",
+                "params": { "name": "api", "cols": null, "rows": null }
+            }),
+            CLIENT_MAX_LINE_BYTES,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            reader.read_object(SERVER_MAX_LINE_BYTES).await.unwrap()["ok"],
+            true
+        );
+        write_ndjson(&mut write_half, &bad_packet, CLIENT_MAX_LINE_BYTES)
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(3), async {
+            loop {
+                let msg = reader
+                    .read_object(SERVER_MAX_LINE_BYTES)
+                    .await
+                    .expect("expected attach_closed(error)");
+                if msg.get("event").and_then(serde_json::Value::as_str) == Some("attach_closed") {
+                    assert_eq!(msg["data"]["reason"], "error");
+                    assert!(msg["data"]["message"].is_string());
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("attach_closed(error) timeout");
+        wait_for_attach_state(&h.paths, "api", false).await;
+    }
+
+    client::disable(&h.paths, "api").await.unwrap();
     h.shutdown().await;
 }

@@ -353,15 +353,16 @@ impl ManagerState {
         })?;
         let socket = self.paths.runner_socket(name);
 
-        if crate::runner_protocol::connect(&socket, name).await.is_ok() {
-            return Ok(socket);
-        }
+        let connect_error = match crate::runner_protocol::connect(&socket, name).await {
+            Ok(_) => return Ok(socket),
+            Err(error) => error,
+        };
 
         if runner_identity_alive(&self.paths.runner_metadata(name)) {
             return Err(ProtocolError::runner_unavailable(
                 name,
                 format!(
-                    "runner for service {name:?} is alive but its control socket is unavailable"
+                    "runner for service {name:?} is alive but cannot be contacted ({connect_error}); if it is from an older served release, stop the legacy runner or restart served"
                 ),
             ));
         }

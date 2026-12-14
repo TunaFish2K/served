@@ -316,7 +316,7 @@ wait_for_manager() {
     local instance_label="$3"
     local attempt=0
 
-    while ((attempt < 10)); do
+    while ((attempt < 35)); do
         if launchd_loaded "$instance_label" &&
             root_cmd -u "$instance_user" env HOME="$instance_home" "$binary_target" list >/dev/null 2>&1; then
             return 0
@@ -342,8 +342,8 @@ report_manager_failure() {
 
 instance_uses_legacy_protocol() {
     local instance_home="$1"
-    path_exists "$instance_home/.local/state/served/runtime/served.sock" &&
-        ! path_exists "$instance_home/.local/state/served/runtime/control.sock"
+    root_cmd test -e "$instance_home/.local/state/served/runtime/served.sock" &&
+        ! root_cmd test -e "$instance_home/.local/state/served/runtime/control.sock"
 }
 
 handoff_instance() {
@@ -433,7 +433,10 @@ restore_instances() {
     for ((index = 0; index < ${#active_labels[@]}; index++)); do
         if ! handoff_instance \
             "${active_users[$index]}" "${active_homes[$index]}" "${active_labels[$index]}"; then
-            failed=1
+            if ! restart_instance \
+                "${active_users[$index]}" "${active_homes[$index]}" "${active_labels[$index]}"; then
+                failed=1
+            fi
         fi
     done
     return "$failed"

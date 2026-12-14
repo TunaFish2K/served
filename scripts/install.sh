@@ -34,8 +34,10 @@ instance_enabled=0
 target_active=0
 target_enabled=0
 handoff_preserved=0
+legacy_system_stopped=0
 assume_yes=0
 declare -a active_instances=()
+declare -A legacy_protocol_stopped=()
 
 fatal() {
     printf 'error: %s\n' "$1" >&2
@@ -441,6 +443,14 @@ install_files() {
     served_docs_install
 }
 
+home_uses_legacy_protocol() {
+    local instance_home="$1"
+
+    [[ -n "$instance_home" && "$instance_home" = /* ]] || return 1
+    root_cmd test -e "$instance_home/.local/state/served/runtime/served.sock" &&
+        ! root_cmd test -e "$instance_home/.local/state/served/runtime/control.sock"
+}
+
 instance_uses_legacy_protocol() {
     local unit="$1"
     local instance_user
@@ -451,15 +461,45 @@ instance_uses_legacy_protocol() {
     instance_user="${instance_user%.service}"
     [[ -n "$instance_user" ]] || return 1
     instance_home="$(getent passwd "$instance_user" | awk -F: 'NR == 1 { print $6; exit }' 2>/dev/null || true)"
-    [[ -n "$instance_home" && "$instance_home" = /* ]] || return 1
-    path_exists "$instance_home/.local/state/served/runtime/served.sock" &&
-        ! path_exists "$instance_home/.local/state/served/runtime/control.sock"
+    home_uses_legacy_protocol "$instance_home"
+}
+
+stop_legacy_protocol_instances() {
+    local unit
+
+    if ((legacy_system_active)) && home_uses_legacy_protocol "$user_home"; then
+        printf 'NOTICE: %s is running a pre-v1 protocol manager; stopping it before upgrading (managed services will restart once)\n' \
+            "$legacy_system_name" >&2
+        if ! systemctl_root stop "$legacy_system_name"; then
+            abort_install "could not stop legacy ${legacy_system_name} before protocol upgrade"
+        fi
+        legacy_system_stopped=1
+    fi
+
+    for unit in "${active_instances[@]}"; do
+        [[ -n "$unit" ]] || continue
+        if instance_uses_legacy_protocol "$unit"; then
+            printf 'NOTICE: %s is running a pre-v1 protocol manager; stopping it before upgrading (managed services will restart once)\n' \
+                "$unit" >&2
+            if ! systemctl_root stop "$unit"; then
+                abort_install "could not stop legacy ${unit} before protocol upgrade"
+            fi
+            legacy_protocol_stopped["$unit"]=1
+        fi
+    done
 }
 
 reload_active_instances() {
     local unit
     for unit in "${active_instances[@]}"; do
         [[ -n "$unit" ]] || continue
+        if ((${legacy_protocol_stopped[$unit]:-0})); then
+            if ! systemctl_root start "$unit" || ! unit_active "$unit"; then
+                abort_install "${unit} failed to start after the protocol upgrade"
+            fi
+            printf '%s restarted with the NDJSON v1 protocol manager\n' "$unit"
+            continue
+        fi
         if instance_uses_legacy_protocol "$unit"; then
             printf 'NOTICE: %s is running a pre-v1 protocol manager; performing a controlled one-time restart (managed services will restart once)\n' \
                 "$unit" >&2
@@ -486,7 +526,7 @@ reload_active_instances() {
 relinquish_legacy_system_manager() {
     local upgraded=0
 
-    ((legacy_system_active)) || return 0
+    ((legacy_system_active && legacy_system_stopped == 0)) || return 0
     if [[ -x "$backup_dir/served" ]]; then
         HOME="$user_home" "$backup_dir/served" daemon --handoff >/dev/null 2>&1 || true
     fi
@@ -609,6 +649,7 @@ if ((shared_upgrade || legacy_system_present || legacy_user_present)); then
 fi
 
 backup_files
+stop_legacy_protocol_instances
 install_files || abort_install "could not install the shared binary and systemd template"
 
 if ((legacy_system_present || legacy_user_present)); then

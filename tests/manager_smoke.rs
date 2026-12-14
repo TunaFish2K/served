@@ -875,7 +875,7 @@ async fn process_group_stops_pipe_descendants() {
         service_dir.join(".served.json"),
         r#"{
   "name": "pipe-group",
-  "command": "sleep 60 & child=$!; printf '%s' \"$child\" > child.pid; wait \"$child\"",
+  "command": "sleep 60 & child=$!; printf '%s' \"$child\" > child.pid.tmp && mv child.pid.tmp child.pid; wait \"$child\"",
   "tty": false,
   "restart": "never"
 }
@@ -901,11 +901,7 @@ async fn process_group_stops_pipe_descendants() {
     wait_for_state(&paths, "pipe-group", ServiceState::Running).await;
 
     let child_path = service_dir.join("child.pid");
-    wait_for_path(&child_path).await;
-    let child_pid: u32 = fs::read_to_string(&child_path)
-        .expect("read child pid")
-        .parse()
-        .expect("parse child pid");
+    let child_pid = wait_for_pid_file(&child_path).await;
     wait_for_process(child_pid).await;
 
     client::disable(&paths, "pipe-group")
@@ -929,7 +925,7 @@ async fn process_group_stops_pty_descendants() {
         service_dir.join(".served.json"),
         r#"{
   "name": "pty-group",
-  "command": "sleep 60 & child=$!; printf '%s' \"$child\" > child.pid; wait \"$child\"",
+  "command": "sleep 60 & child=$!; printf '%s' \"$child\" > child.pid.tmp && mv child.pid.tmp child.pid; wait \"$child\"",
   "tty": true,
   "restart": "never"
 }
@@ -955,11 +951,7 @@ async fn process_group_stops_pty_descendants() {
     wait_for_state(&paths, "pty-group", ServiceState::Running).await;
 
     let child_path = service_dir.join("child.pid");
-    wait_for_path(&child_path).await;
-    let child_pid: u32 = fs::read_to_string(&child_path)
-        .expect("read child pid")
-        .parse()
-        .expect("parse child pid");
+    let child_pid = wait_for_pid_file(&child_path).await;
     wait_for_process(child_pid).await;
 
     client::disable(&paths, "pty-group").await.expect("disable");
@@ -1577,6 +1569,18 @@ async fn wait_for_path(path: &Path) {
         sleep(Duration::from_millis(20)).await;
     }
     panic!("timed out waiting for {}", path.display());
+}
+
+async fn wait_for_pid_file(path: &Path) -> u32 {
+    for _ in 0..100 {
+        if let Ok(contents) = fs::read_to_string(path) {
+            if let Ok(pid) = contents.trim().parse::<u32>() {
+                return pid;
+            }
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    panic!("timed out waiting for valid pid in {}", path.display());
 }
 
 async fn wait_for_absent(path: &Path) {

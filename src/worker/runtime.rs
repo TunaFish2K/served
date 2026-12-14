@@ -693,12 +693,24 @@ async fn terminate_process_group(
     pgid: u32,
     wait: &mut oneshot::Receiver<Result<ExitOutcome, String>>,
 ) -> Result<(), String> {
-    signal_process_group(pgid, Signal::SIGTERM)?;
+    if let Err(error) = signal_process_group(pgid, Signal::SIGTERM) {
+        // On macOS/XNU, kill(-pgid, ...) can return EPERM when the process
+        // group leader has already exited into a zombie before wait() reaps it.
+        if wait_for_exit(wait, Duration::from_millis(100)).await? {
+            return Ok(());
+        }
+        return Err(error);
+    }
     if wait_for_exit(wait, TERMINATION_TIMEOUT).await? {
         return Ok(());
     }
 
-    signal_process_group(pgid, Signal::SIGKILL)?;
+    if let Err(error) = signal_process_group(pgid, Signal::SIGKILL) {
+        if wait_for_exit(wait, Duration::from_millis(100)).await? {
+            return Ok(());
+        }
+        return Err(error);
+    }
     if wait_for_exit(wait, TERMINATION_TIMEOUT).await? {
         return Ok(());
     }

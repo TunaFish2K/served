@@ -451,8 +451,13 @@ async fn run_attach_stream(
     let mut output_buf = vec![0_u8; ATTACH_CHUNK_MAX_RAW_BYTES];
 
     loop {
+        if closing_rx.borrow().is_some() {
+            drop(runner_read);
+            drop(runner_write);
+            send_attach_closed(&mut writer, AttachCloseReason::ManagerClosing, None).await;
+            return;
+        }
         tokio::select! {
-            biased;
             changed = closing_rx.changed() => {
                 if changed.is_ok() && closing_rx.borrow().is_some() {
                     drop(runner_read);

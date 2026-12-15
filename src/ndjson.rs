@@ -17,12 +17,14 @@ pub enum FrameReadError {
 
 pub struct NdjsonReader<R> {
     inner: BufReader<R>,
+    line: Vec<u8>,
 }
 
 impl<R: AsyncRead + Unpin> NdjsonReader<R> {
     pub fn new(reader: R) -> Self {
         Self {
             inner: BufReader::new(reader),
+            line: Vec::new(),
         }
     }
 
@@ -30,39 +32,48 @@ impl<R: AsyncRead + Unpin> NdjsonReader<R> {
         self.inner.into_inner()
     }
 
+    /// Read a single NDJSON object frame.
+    ///
+    /// Cancel-safe for use inside `tokio::select!`: partial line bytes consumed
+    /// from the underlying `BufReader` are retained in `self.line` if the future
+    /// is dropped before `\n` arrives.
     pub async fn read_object(
         &mut self,
         max_bytes: usize,
     ) -> Result<Map<String, Value>, FrameReadError> {
-        let mut line = Vec::new();
         loop {
             let chunk = self.inner.fill_buf().await.map_err(FrameReadError::Io)?;
             if chunk.is_empty() {
-                if line.is_empty() {
+                if self.line.is_empty() {
                     return Err(FrameReadError::Eof);
                 }
+                self.line.clear();
                 return Err(FrameReadError::InvalidJson(
                     "unexpected EOF before newline terminator".to_owned(),
                 ));
             }
             if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
                 let take = pos + 1;
-                if line.len() + take > max_bytes {
+                if self.line.len() + take > max_bytes {
                     self.inner.consume(take);
+                    self.line.clear();
                     return Err(FrameReadError::FrameTooLarge { max_bytes });
                 }
-                line.extend_from_slice(&chunk[..take]);
+                self.line.extend_from_slice(&chunk[..take]);
                 self.inner.consume(take);
                 break;
             }
             let available = chunk.len();
-            if line.len() + available > max_bytes {
+            if self.line.len() + available > max_bytes {
                 self.inner.consume(available);
+                self.line.clear();
                 return Err(FrameReadError::FrameTooLarge { max_bytes });
             }
-            line.extend_from_slice(chunk);
+            self.line.extend_from_slice(chunk);
             self.inner.consume(available);
         }
+
+        let mut line = std::mem::take(&mut self.line);
 
         // Strip trailing LF and optional CR.
         if line.last() == Some(&b'\n') {
@@ -200,5 +211,59 @@ mod tests {
         let b = new_packet_id();
         assert_eq!(a.len(), 36);
         assert_ne!(a, b);
+    }
+
+    #[tokio::test]
+    async fn ndjson_reader_is_cancel_safe_across_select_interruptions() {
+        let (mut writer, reader) = tokio::io::duplex(65536);
+        let mut ndjson = NdjsonReader::new(reader);
+
+        let payload = "x".repeat(20_000);
+        let frame = format!("{{\"chunk\":\"{payload}\"}}\n");
+        let split_a = 4096;
+        let split_b = 12_000;
+
+        writer
+            .write_all(&frame.as_bytes()[..split_a])
+            .await
+            .unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);
+        tx.send(()).await.unwrap();
+
+        // First read_object consumes the first chunk into self.line, then gets cancelled by select!.
+        let interrupted = tokio::select! {
+            biased;
+            res = ndjson.read_object(CLIENT_MAX_LINE_BYTES) => {
+                panic!("frame was incomplete, should not resolve: {res:?}");
+            }
+            Some(()) = rx.recv() => true,
+        };
+        assert!(interrupted);
+
+        // Write a second partial chunk and interrupt again.
+        writer
+            .write_all(&frame.as_bytes()[split_a..split_b])
+            .await
+            .unwrap();
+        tx.send(()).await.unwrap();
+        let interrupted = tokio::select! {
+            biased;
+            res = ndjson.read_object(CLIENT_MAX_LINE_BYTES) => {
+                panic!("frame was still incomplete, should not resolve: {res:?}");
+            }
+            Some(()) = rx.recv() => true,
+        };
+        assert!(interrupted);
+
+        // Finish writing the frame and verify the complete object is decoded intact.
+        writer
+            .write_all(&frame.as_bytes()[split_b..])
+            .await
+            .unwrap();
+        let obj = ndjson.read_object(CLIENT_MAX_LINE_BYTES).await.unwrap();
+        assert_eq!(
+            obj.get("chunk").and_then(Value::as_str),
+            Some(payload.as_str())
+        );
     }
 }

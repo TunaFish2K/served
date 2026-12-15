@@ -2997,3 +2997,94 @@ async fn readonly_attach_silently_ignores_attach_input_before_base64_decode() {
     client::disable(&h.paths, "api").await.unwrap();
     h.shutdown().await;
 }
+
+#[tokio::test]
+async fn control_socket_enforces_strict_envelope_and_keeps_connection_alive_after_invalid_handoff()
+{
+    let mut h = LifecycleHarness::new().await;
+
+    // 1. Unknown top-level field during handshake is rejected and closes connection.
+    let stream = tokio::net::UnixStream::connect(h.paths.control_socket_path())
+        .await
+        .unwrap();
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = NdjsonReader::new(read_half);
+    write_ndjson(
+        &mut write_half,
+        &serde_json::json!({
+            "version": 1,
+            "id": "bad-hello",
+            "op": "hello",
+            "params": null,
+            "extra": 1
+        }),
+        CLIENT_MAX_LINE_BYTES,
+    )
+    .await
+    .unwrap();
+    let resp = reader.read_object(SERVER_MAX_LINE_BYTES).await.unwrap();
+    assert_eq!(resp["ok"], false);
+    assert_eq!(resp["error"]["code"], "invalid_request");
+    assert_eq!(resp["error"]["details"]["field"], "extra");
+
+    // 2. After valid handshake, an invalid handoff executable returns invalid_request
+    // with details.field == "executable" and keeps the control connection usable.
+    let stream = tokio::net::UnixStream::connect(h.paths.control_socket_path())
+        .await
+        .unwrap();
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = NdjsonReader::new(read_half);
+    write_ndjson(
+        &mut write_half,
+        &serde_json::json!({
+            "version": 1,
+            "id": "h1",
+            "op": "hello",
+            "params": null
+        }),
+        CLIENT_MAX_LINE_BYTES,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        reader.read_object(SERVER_MAX_LINE_BYTES).await.unwrap()["ok"],
+        true
+    );
+
+    write_ndjson(
+        &mut write_half,
+        &serde_json::json!({
+            "version": 1,
+            "id": "ho1",
+            "op": "handoff",
+            "params": { "executable": "relative/served" }
+        }),
+        CLIENT_MAX_LINE_BYTES,
+    )
+    .await
+    .unwrap();
+    let resp = reader.read_object(SERVER_MAX_LINE_BYTES).await.unwrap();
+    assert_eq!(resp["ok"], false);
+    assert_eq!(resp["error"]["code"], "invalid_request");
+    assert_eq!(resp["error"]["details"]["field"], "executable");
+
+    // Connection must still accept subsequent requests.
+    write_ndjson(
+        &mut write_half,
+        &serde_json::json!({
+            "version": 1,
+            "id": "unk1",
+            "op": "bogus",
+            "params": null
+        }),
+        CLIENT_MAX_LINE_BYTES,
+    )
+    .await
+    .unwrap();
+    let next = reader.read_object(SERVER_MAX_LINE_BYTES).await.unwrap();
+    assert_eq!(next["reply_to"], "unk1");
+    assert_eq!(next["ok"], false);
+    assert_eq!(next["error"]["code"], "unknown_op");
+
+    h.shutdown().await;
+}

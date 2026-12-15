@@ -167,6 +167,30 @@ pub fn parse_control_request(
         ));
     };
 
+    if map.contains_key("event") {
+        return Err(if !handshake_done {
+            ParsedControlError::new(
+                ControlErrResponse::new(
+                    Some(id),
+                    "handshake_required",
+                    "control handshake required",
+                    None,
+                ),
+                true,
+            )
+        } else {
+            ParsedControlError::new(
+                ControlErrResponse::new(
+                    Some(id),
+                    "invalid_request",
+                    "event packets are not allowed on control socket",
+                    Some(json!({ "field": "op" })),
+                ),
+                false,
+            )
+        });
+    }
+
     let Some(op_name) = map.get("op").and_then(Value::as_str) else {
         return Err(ParsedControlError::new(
             ControlErrResponse::new(
@@ -226,14 +250,28 @@ pub fn parse_control_request(
         ));
     };
 
+    for key in map.keys() {
+        if !matches!(key.as_str(), "version" | "id" | "op" | "params") {
+            return Err(ParsedControlError::new(
+                ControlErrResponse::new(
+                    Some(id),
+                    "invalid_request",
+                    format!("unexpected envelope field {key:?}"),
+                    Some(json!({ "field": key })),
+                ),
+                !handshake_done,
+            ));
+        }
+    }
+
     let op = match op_name {
         "hello" => {
-            if !params.is_null() && !params.is_object() {
+            if !params.is_null() {
                 return Err(ParsedControlError::new(
                     ControlErrResponse::new(
                         Some(id),
                         "invalid_request",
-                        "hello params must be null or object",
+                        "hello params must be null",
                         Some(json!({ "field": "params" })),
                     ),
                     true,
@@ -366,5 +404,73 @@ async fn send_control(
             bail!("control request failed")
         }
         None => bail!("invalid control response envelope"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn obj(value: Value) -> Map<String, Value> {
+        value.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn control_envelope_rejects_unknown_fields_events_and_non_null_hello_params() {
+        let err = parse_control_request(
+            obj(json!({
+                "version": 1,
+                "id": "c1",
+                "op": "hello",
+                "params": null,
+                "extra": 123
+            })),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.response.error.code, "invalid_request");
+        assert_eq!(
+            err.response.error.details,
+            Some(json!({ "field": "extra" }))
+        );
+        assert!(err.disconnect);
+
+        let err = parse_control_request(
+            obj(json!({
+                "version": 1,
+                "id": "c2",
+                "op": "hello",
+                "params": { "unexpected": true }
+            })),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.response.error.code, "invalid_request");
+        assert!(err.disconnect);
+
+        let err = parse_control_request(
+            obj(json!({
+                "version": 1,
+                "id": "c3",
+                "event": "attach_detach",
+                "data": null
+            })),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err.response.error.code, "invalid_request");
+        assert!(!err.disconnect);
+
+        let ok = parse_control_request(
+            obj(json!({
+                "version": 1,
+                "id": "c4",
+                "op": "hello",
+                "params": null
+            })),
+            false,
+        )
+        .unwrap();
+        assert_eq!(ok.op, ControlOp::Hello);
     }
 }

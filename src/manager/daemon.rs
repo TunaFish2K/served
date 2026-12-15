@@ -790,10 +790,10 @@ async fn handle_control_connection(
                             Some(request.id),
                             "invalid_request",
                             message,
-                            None,
+                            Some(json!({ "field": "executable" })),
                         );
                         write_ndjson(&mut write_half, &response, SERVER_MAX_LINE_BYTES).await?;
-                        return Ok(());
+                        continue;
                     }
                 };
                 let response = ControlOkResponse::new(request.id, Value::Null);

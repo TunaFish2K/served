@@ -234,8 +234,9 @@ async fn wait_backoff(
                 let _ = reply.send(Ok(()));
                 BackoffOutcome::Restart(service)
             }
-            Some(WorkerCommand::Attach { stream }) => {
+            Some(WorkerCommand::Attach { stream, release }) => {
                 drop(stream);
+                drop(release);
                 BackoffOutcome::Timer
             }
             Some(WorkerCommand::Resize { reply, .. }) => {
@@ -268,13 +269,16 @@ async fn supervise_process(
         .await;
 
     let mut attach_count = 0_usize;
-    let (attach_done_tx, mut attach_done_rx) = mpsc::unbounded_channel::<()>();
+    let (attach_done_tx, mut attach_done_rx) =
+        mpsc::unbounded_channel::<Option<super::AttachReleaseGuard>>();
 
     loop {
         tokio::select! {
             result = &mut session.exit => {
                 session.abort_io();
-                deactivate_attaches(&events, &name, &mut attach_count).await;
+                if session.mode == AttachMode::ReadOnly {
+                    deactivate_attaches(&events, &name, &mut attach_count).await;
+                }
                 let outcome = result
                     .map_err(|error| error.to_string())?
                     .map_err(|error| error.to_string())?;
@@ -288,7 +292,9 @@ async fn supervise_process(
                     match terminate_process_group(session.pgid, &mut session.exit).await {
                         Ok(()) => {
                             session.abort_io();
-                            deactivate_attaches(&events, &name, &mut attach_count).await;
+                            if session.mode == AttachMode::ReadOnly {
+                                deactivate_attaches(&events, &name, &mut attach_count).await;
+                            }
                             let _ = reply.send(Ok(()));
                             return Ok(ProcessOutcome::Stopped);
                         }
@@ -301,7 +307,9 @@ async fn supervise_process(
                     match terminate_process_group(session.pgid, &mut session.exit).await {
                         Ok(()) => {
                             session.abort_io();
-                            deactivate_attaches(&events, &name, &mut attach_count).await;
+                            if session.mode == AttachMode::ReadOnly {
+                                deactivate_attaches(&events, &name, &mut attach_count).await;
+                            }
                             let _ = reply.send(Ok(()));
                             return Ok(ProcessOutcome::Restart { service });
                         }
@@ -310,12 +318,13 @@ async fn supervise_process(
                         }
                     }
                 }
-                Some(WorkerCommand::Attach { stream }) => {
+                Some(WorkerCommand::Attach { stream, release }) => {
                     if session.mode == AttachMode::Interactive && attach_count > 0 {
                         drop(stream);
+                        drop(release);
                         continue;
                     }
-                    if attach_count == 0 {
+                    if session.mode == AttachMode::ReadOnly && attach_count == 0 {
                         let _ = events.send(WorkerEvent::AttachChanged {
                             name: name.clone(),
                             active: true,
@@ -327,12 +336,14 @@ async fn supervise_process(
                     if let Some(input) = session.input.clone() {
                         tokio::spawn(async move {
                             relay_interactive_attach(stream, input, output, replay).await;
-                            let _ = done.send(());
+                            // Hand the guard back to supervise_process so `attach_count` is
+                            // decremented *before* `AttachReleaseGuard::drop` unlocks the runner.
+                            let _ = done.send(release);
                         });
                     } else {
                         tokio::spawn(async move {
                             relay_readonly_attach(stream, output, replay).await;
-                            let _ = done.send(());
+                            let _ = done.send(release);
                         });
                     }
                 }
@@ -346,13 +357,16 @@ async fn supervise_process(
                 None => {
                     terminate_process_group(session.pgid, &mut session.exit).await?;
                     session.abort_io();
-                    deactivate_attaches(&events, &name, &mut attach_count).await;
+                    if session.mode == AttachMode::ReadOnly {
+                        deactivate_attaches(&events, &name, &mut attach_count).await;
+                    }
                     return Ok(ProcessOutcome::Stopped);
                 }
             },
-            Some(_) = attach_done_rx.recv(), if attach_count > 0 => {
+            Some(release) = attach_done_rx.recv(), if attach_count > 0 => {
                 attach_count -= 1;
-                if attach_count == 0 {
+                drop(release);
+                if session.mode == AttachMode::ReadOnly && attach_count == 0 {
                     let _ = events.send(WorkerEvent::AttachChanged {
                         name: name.clone(),
                         active: false,

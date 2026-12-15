@@ -41,7 +41,7 @@ use crate::{
         RequestOp, ServerMeta, WatchEvent, decode_base64, encode_base64, frame_error_to_response,
         parse_attach_client_event, parse_rpc_request,
     },
-    runner_protocol::RunnerRequest,
+    runner_protocol::{RunnerRequest, RunnerResponse},
 };
 
 enum LifecycleCommand {
@@ -588,6 +588,9 @@ async fn run_attach_stream(
                             AttachClientEvent::AttachDetach => {
                                 drop(runner_read);
                                 drop(runner_write);
+                                if tty {
+                                    wait_for_runner_attach_release(&runner_socket, &service).await;
+                                }
                                 send_attach_closed(&mut writer, AttachCloseReason::Detached, None)
                                     .await;
                                 return;
@@ -596,6 +599,24 @@ async fn run_attach_stream(
                     }
                 }
             }
+        }
+    }
+}
+
+async fn wait_for_runner_attach_release(runner_socket: &Path, service: &str) {
+    // Wait briefly for the runner to observe the closed raw attach socket and clear
+    // `attach_active` before sending `attach_closed(detached)`, so an immediate
+    // re-attach on another connection does not race into `attach_busy` (including
+    // against live 0.20.0 runners retained across a hot handoff).
+    let delays_ms = [0_u64, 1, 2, 5, 10, 10, 15, 20, 25, 30, 35];
+    for delay_ms in delays_ms {
+        if delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+        match crate::runner_protocol::request(runner_socket, service, RunnerRequest::Status).await {
+            Ok(RunnerResponse::Status { status }) if !status.attach_active => return,
+            Ok(_) => {}
+            Err(_) => return,
         }
     }
 }

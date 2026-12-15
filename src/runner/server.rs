@@ -41,6 +41,10 @@ pub async fn run(name: String, socket_path: PathBuf) -> Result<()> {
 
     let result = loop {
         tokio::select! {
+            Some(token) = state.attach_released.recv() => {
+                state.reset_attach(&token);
+                state.publish_status();
+            }
             accepted = listener.accept() => {
                 let (stream, _) = accepted.context("accept runner connection")?;
                 let commands = commands.clone();
@@ -65,8 +69,8 @@ pub async fn run(name: String, socket_path: PathBuf) -> Result<()> {
                     state.publish_status();
                     let _ = reply.send(result);
                 }
-                RunnerCommand::AttachStream { token, stream } => {
-                    state.attach_stream(token, stream).await;
+                RunnerCommand::AttachStream { token, stream, release } => {
+                    state.attach_stream(token, stream, release).await;
                 }
                 RunnerCommand::Exit => break Ok(()),
             },
@@ -185,7 +189,7 @@ async fn handle_connection(
                 .await
                 .context("prepare runner attach")?;
             match receiver.await.context("receive runner attach response")? {
-                Ok(token) => {
+                Ok((token, release)) => {
                     send_json(
                         &mut frame,
                         &RunnerResponse::Attach {
@@ -195,7 +199,11 @@ async fn handle_connection(
                     .await?;
                     let stream = into_handoff(frame)?;
                     commands
-                        .send(RunnerCommand::AttachStream { token, stream })
+                        .send(RunnerCommand::AttachStream {
+                            token,
+                            stream,
+                            release,
+                        })
                         .await
                         .context("send runner attach stream")?;
                 }

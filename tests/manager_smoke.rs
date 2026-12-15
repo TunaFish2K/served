@@ -2848,3 +2848,61 @@ async fn slow_stop_does_not_block_accept_or_concurrent_reads() {
     client::disable(&h.paths, "api").await.unwrap();
     h.shutdown().await;
 }
+
+#[tokio::test]
+async fn attach_detach_allows_immediate_reattach_under_heavy_tty_output() {
+    let mut h = LifecycleHarness::new().await;
+    h.config(
+        true,
+        "while :; do printf '0123456789abcdef0123456789abcdef0123456789abcdef\\n'; done",
+        "never",
+    );
+    client::enable(&h.paths, EnableKind::Directory, &h.directory)
+        .await
+        .expect("enable noisy tty");
+    wait_for_state(&h.paths, "api", ServiceState::Running).await;
+
+    for attempt in 0..10 {
+        let session = client::attach(&h.paths, "api", Some(80), Some(24))
+            .await
+            .unwrap_or_else(|err| panic!("attach failed on attempt {attempt}: {err:#}"));
+        let (_, mut reader, mut writer) = session.split();
+
+        let drain = tokio::spawn(async move {
+            while let Some(event) = reader.next_event().await.unwrap() {
+                if let AttachServerEvent::AttachClosed { reason, .. } = event {
+                    return reason;
+                }
+            }
+            panic!("attach stream ended without attach_closed");
+        });
+
+        let mut next_conn = ClientConnection::connect(&h.paths)
+            .await
+            .expect("pre-connect reattach client");
+
+        writer.send_detach().await.expect("send attach_detach");
+        let reason = timeout(Duration::from_secs(3), drain)
+            .await
+            .expect("attach_closed timeout")
+            .unwrap();
+        assert_eq!(reason, AttachCloseReason::Detached);
+
+        // Re-attach immediately on a pre-handshaked connection with zero delay.
+        let reattach = next_conn
+            .rpc(
+                "attach",
+                serde_json::json!({ "name": "api", "cols": 80, "rows": 24 }),
+            )
+            .await
+            .unwrap_or_else(|err| {
+                panic!("immediate re-attach after attach_closed(detached) failed on attempt {attempt}: {err:#}")
+            });
+        assert_eq!(reattach["service"], "api");
+        drop(next_conn);
+        wait_for_attach_state(&h.paths, "api", false).await;
+    }
+
+    client::disable(&h.paths, "api").await.unwrap();
+    h.shutdown().await;
+}

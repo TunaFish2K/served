@@ -3,6 +3,10 @@ use std::{
     fs,
     os::unix::fs::PermissionsExt,
     path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -19,7 +23,9 @@ use crate::{
         LaunchSpec, RunnerError, RunnerErrorCode, RunnerHistoryRecord, RunnerMetadata,
         RunnerRequest, RunnerResponse, RunnerServiceState as ServiceState, RunnerStatus,
     },
-    worker::{WORKER_EVENT_CAPACITY, WorkerCommand, WorkerEvent, spawn_service},
+    worker::{
+        AttachReleaseGuard, WORKER_EVENT_CAPACITY, WorkerCommand, WorkerEvent, spawn_service,
+    },
 };
 
 const CRASH_WINDOW: Duration = Duration::from_secs(60);
@@ -35,11 +41,13 @@ enum RunnerCommand {
         reply: oneshot::Sender<std::result::Result<RunnerResponse, RunnerError>>,
     },
     PrepareAttach {
-        reply: oneshot::Sender<std::result::Result<String, AttachError>>,
+        reply:
+            oneshot::Sender<std::result::Result<(String, Option<AttachReleaseGuard>), AttachError>>,
     },
     AttachStream {
         token: String,
         stream: HandoffStream,
+        release: Option<AttachReleaseGuard>,
     },
     Exit,
 }
@@ -92,6 +100,9 @@ struct RunnerState {
     pid_start_time: Option<u64>,
     attach_active: bool,
     attach_token: Option<String>,
+    attach_live: Option<Arc<AtomicBool>>,
+    attach_released_tx: mpsc::UnboundedSender<String>,
+    attach_released: mpsc::UnboundedReceiver<String>,
     failures: FailureTracker,
     events: mpsc::Receiver<WorkerEvent>,
     worker_task: Option<tokio::task::JoinHandle<()>>,
@@ -107,6 +118,7 @@ impl RunnerState {
     ) -> Self {
         let metadata_path = socket_path.with_file_name("runner.json");
         let (_, events) = mpsc::channel(WORKER_EVENT_CAPACITY);
+        let (attach_released_tx, attach_released) = mpsc::unbounded_channel();
         Self {
             name,
             metadata_path,
@@ -118,6 +130,9 @@ impl RunnerState {
             pid_start_time: None,
             attach_active: false,
             attach_token: None,
+            attach_live: None,
+            attach_released_tx,
+            attach_released,
             failures: FailureTracker::default(),
             events,
             worker_task: None,
@@ -338,6 +353,7 @@ impl RunnerState {
         self.pid_start_time = None;
         self.attach_active = false;
         self.attach_token = None;
+        self.attach_live = None;
         self.manually_stopped = false;
         let (events, receiver) = mpsc::channel(WORKER_EVENT_CAPACITY);
         let (worker, task) = spawn_service(service, BTreeMap::new(), events);
@@ -355,6 +371,7 @@ impl RunnerState {
         self.pid_start_time = None;
         self.attach_active = false;
         self.attach_token = None;
+        self.attach_live = None;
         self.write_metadata();
         Ok(())
     }
@@ -365,7 +382,25 @@ impl RunnerState {
         Ok(())
     }
 
-    fn prepare_attach(&mut self) -> std::result::Result<String, AttachError> {
+    fn sync_attach_live(&mut self) {
+        while let Ok(token) = self.attach_released.try_recv() {
+            self.reset_attach(&token);
+        }
+        if self
+            .attach_live
+            .as_ref()
+            .is_some_and(|live| !live.load(Ordering::Acquire))
+        {
+            self.attach_active = false;
+            self.attach_token = None;
+            self.attach_live = None;
+        }
+    }
+
+    fn prepare_attach(
+        &mut self,
+    ) -> std::result::Result<(String, Option<AttachReleaseGuard>), AttachError> {
+        self.sync_attach_live();
         let Some(spec) = self.spec.as_ref() else {
             return Err(AttachError::Error(RunnerError::new(
                 RunnerErrorCode::Internal,
@@ -397,19 +432,39 @@ impl RunnerState {
             )));
         }
         let token = format!("{:032x}", rand::random::<u128>());
-        if spec.config.tty {
+        let release = if spec.config.tty {
+            let live = Arc::new(AtomicBool::new(true));
             self.attach_active = true;
             self.attach_token = Some(token.clone());
-        }
-        Ok(token)
+            self.attach_live = Some(live.clone());
+            Some(AttachReleaseGuard::new(
+                token.clone(),
+                live,
+                self.attach_released_tx.clone(),
+            ))
+        } else {
+            None
+        };
+        Ok((token, release))
     }
 
-    async fn attach_stream(&mut self, token: String, stream: HandoffStream) {
+    async fn attach_stream(
+        &mut self,
+        token: String,
+        stream: HandoffStream,
+        release: Option<AttachReleaseGuard>,
+    ) {
         let Some(worker) = self.worker.clone() else {
+            drop(release);
             self.reset_attach(&token);
+            self.publish_status();
             return;
         };
-        if worker.send(WorkerCommand::Attach { stream }).await.is_err() {
+        if worker
+            .send(WorkerCommand::Attach { stream, release })
+            .await
+            .is_err()
+        {
             self.reset_attach(&token);
             self.publish_status();
         }
@@ -447,10 +502,12 @@ impl RunnerState {
         if self.attach_token.as_deref() == Some(token) {
             self.attach_active = false;
             self.attach_token = None;
+            self.attach_live = None;
         }
     }
 
     fn status(&mut self) -> RunnerStatus {
+        self.sync_attach_live();
         let (tty, restart, persist_logs) = self
             .spec
             .as_ref()
@@ -535,6 +592,7 @@ impl RunnerState {
                 self.pid_start_time = None;
                 self.attach_active = false;
                 self.attach_token = None;
+                self.attach_live = None;
                 let should_restart = self
                     .spec
                     .as_ref()
@@ -552,6 +610,7 @@ impl RunnerState {
                 self.pid_start_time = None;
                 self.attach_active = false;
                 self.attach_token = None;
+                self.attach_live = None;
                 self.write_metadata();
             }
             WorkerEvent::Stopped { .. } => {
@@ -561,6 +620,7 @@ impl RunnerState {
                 self.worker = None;
                 self.attach_active = false;
                 self.attach_token = None;
+                self.attach_live = None;
                 self.write_metadata();
             }
             WorkerEvent::Failed { error, .. } => {
@@ -571,12 +631,20 @@ impl RunnerState {
                 self.pid_start_time = None;
                 self.attach_active = false;
                 self.attach_token = None;
+                self.attach_live = None;
                 self.write_metadata();
             }
             WorkerEvent::AttachChanged { active, .. } => {
-                self.attach_active = active;
-                if !active {
-                    self.attach_token = None;
+                // TTY interactive attach ownership is tracked exclusively via
+                // token-scoped AttachReleaseGuard so queued output cannot delay
+                // release or allow a stale event to clear a newer session.
+                let is_tty = self.spec.as_ref().is_some_and(|spec| spec.config.tty);
+                if !is_tty {
+                    self.attach_active = active;
+                    if !active {
+                        self.attach_token = None;
+                        self.attach_live = None;
+                    }
                 }
             }
         }

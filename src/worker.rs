@@ -1,4 +1,11 @@
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use anyhow::Result;
 use tokio::sync::{mpsc, oneshot};
@@ -11,6 +18,37 @@ const BACKOFF_BASE: Duration = Duration::from_millis(250);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
 pub const WORKER_EVENT_CAPACITY: usize = 256;
 
+/// Token-scoped guard dropped as soon as an interactive attach relay terminates,
+/// bypassing the bounded `WorkerEvent::Output` channel so `attach_active` clears
+/// immediately without waiting behind queued output chunks.
+#[derive(Debug)]
+pub struct AttachReleaseGuard {
+    token: String,
+    live: Arc<AtomicBool>,
+    released: mpsc::UnboundedSender<String>,
+}
+
+impl AttachReleaseGuard {
+    pub fn new(
+        token: String,
+        live: Arc<AtomicBool>,
+        released: mpsc::UnboundedSender<String>,
+    ) -> Self {
+        Self {
+            token,
+            live,
+            released,
+        }
+    }
+}
+
+impl Drop for AttachReleaseGuard {
+    fn drop(&mut self) {
+        self.live.store(false, Ordering::Release);
+        let _ = self.released.send(self.token.clone());
+    }
+}
+
 #[derive(Debug)]
 pub enum WorkerCommand {
     Stop {
@@ -22,6 +60,7 @@ pub enum WorkerCommand {
     },
     Attach {
         stream: HandoffStream,
+        release: Option<AttachReleaseGuard>,
     },
     Resize {
         cols: u16,

@@ -364,25 +364,29 @@ async fn execute(command: Option<Command>, json_output: bool) -> Result<Value> {
         }
         Some(Command::Disable { name }) => {
             let current = std::env::current_dir().context("read current directory")?;
-            let service = client::resolve_name(&paths, name, &current).await?;
-            client::disable(&paths, &service).await?;
+            let mut conn = client::ClientConnection::connect(&paths).await?;
+            let service = conn.resolve_name(name, &current).await?;
+            conn.disable(&service).await?;
         }
         Some(Command::Restart { name }) => {
             let current = std::env::current_dir().context("read current directory")?;
-            let service = client::resolve_name(&paths, name, &current).await?;
-            let service = client::restart(&paths, &service).await?;
+            let mut conn = client::ClientConnection::connect(&paths).await?;
+            let service = conn.resolve_name(name, &current).await?;
+            let service = conn.restart(&service).await?;
             return Ok(json!({ "service": service }));
         }
         Some(Command::Start { name }) => {
             let current = std::env::current_dir().context("read current directory")?;
-            let service = client::resolve_name(&paths, name, &current).await?;
-            let service = client::start(&paths, &service).await?;
+            let mut conn = client::ClientConnection::connect(&paths).await?;
+            let service = conn.resolve_name(name, &current).await?;
+            let service = conn.start(&service).await?;
             return Ok(json!({ "service": service }));
         }
         Some(Command::Stop { name }) => {
             let current = std::env::current_dir().context("read current directory")?;
-            let service = client::resolve_name(&paths, name, &current).await?;
-            let service = client::stop(&paths, &service).await?;
+            let mut conn = client::ClientConnection::connect(&paths).await?;
+            let service = conn.resolve_name(name, &current).await?;
+            let service = conn.stop(&service).await?;
             return Ok(json!({ "service": service }));
         }
         Some(Command::Attach {
@@ -392,8 +396,9 @@ async fn execute(command: Option<Command>, json_output: bool) -> Result<Value> {
         }) => attach::attach(paths, name, stream, no_stdin).await?,
         Some(Command::Get { name }) => {
             let current = std::env::current_dir().context("read current directory")?;
-            let service = client::resolve_name(&paths, name, &current).await?;
-            return print_get(&paths, &service, json_output).await;
+            let mut conn = client::ClientConnection::connect(&paths).await?;
+            let service = conn.resolve_name(name, &current).await?;
+            return print_get(&mut conn, &service, json_output).await;
         }
         Some(Command::List) => return print_list(&paths, json_output).await,
         Some(Command::History {
@@ -405,8 +410,10 @@ async fn execute(command: Option<Command>, json_output: bool) -> Result<Value> {
             list,
         }) => {
             let current = std::env::current_dir().context("read current directory")?;
-            let service = client::resolve_name(&paths, name, &current).await?;
+            let mut conn = client::ClientConnection::connect(&paths).await?;
+            let service = conn.resolve_name(name, &current).await?;
             return print_history(
+                &mut conn,
                 &paths,
                 &service,
                 HistoryOptions {
@@ -455,8 +462,12 @@ fn format_service_line(service: &Service) -> String {
     )
 }
 
-async fn print_get(paths: &ServedPaths, name: &str, json_output: bool) -> Result<Value> {
-    let service = client::get(paths, name).await?;
+async fn print_get(
+    conn: &mut client::ClientConnection,
+    name: &str,
+    json_output: bool,
+) -> Result<Value> {
+    let service = conn.get(name).await?;
     if !json_output {
         print_text(&format_service_line(&service)).await?;
     }
@@ -484,6 +495,7 @@ struct HistoryOptions {
 }
 
 async fn print_history(
+    conn: &mut client::ClientConnection,
     paths: &ServedPaths,
     service: &str,
     options: HistoryOptions,
@@ -496,7 +508,7 @@ async fn print_history(
         stdout,
         list,
     } = options;
-    let (service, records) = client::history_list(paths, service).await?;
+    let (service, records) = conn.history_list(service).await?;
     if list {
         if !json_output {
             let text = records
@@ -533,11 +545,11 @@ async fn print_history(
             && (!std::io::stdin().is_terminal() || !std::io::stdout().is_terminal()))
     {
         let mut output = tokio::io::stdout();
-        write_history_text(paths, &service, &record, &mut output).await?;
+        write_history_text(conn, &service, &record, &mut output).await?;
         return Ok(Value::Null);
     }
     if json_output && !path_only {
-        let content = read_history_content(paths, &service, &record).await?;
+        let content = read_history_content(conn, &service, &record).await?;
         let document = HistoryJson {
             service: &service,
             run_id: &record.run_id,
@@ -591,7 +603,7 @@ struct HistoryPage {
 }
 
 async fn write_history_text<W>(
-    paths: &ServedPaths,
+    conn: &mut client::ClientConnection,
     service: &str,
     record: &HistoryRecord,
     output: &mut W,
@@ -601,7 +613,7 @@ where
 {
     let mut offset = 0_u64;
     while offset < record.bytes {
-        let page = history_page(paths, service, &record.run_id, offset, record.bytes).await?;
+        let page = history_page(conn, service, &record.run_id, offset, record.bytes).await?;
         if !write_output(output, page.content.as_bytes()).await? {
             return Ok(());
         }
@@ -617,14 +629,14 @@ where
 }
 
 async fn read_history_content(
-    paths: &ServedPaths,
+    conn: &mut client::ClientConnection,
     service: &str,
     record: &HistoryRecord,
 ) -> Result<String> {
     let mut content = String::new();
     let mut offset = 0_u64;
     while offset < record.bytes {
-        let page = history_page(paths, service, &record.run_id, offset, record.bytes).await?;
+        let page = history_page(conn, service, &record.run_id, offset, record.bytes).await?;
         content.push_str(&page.content);
         if page.eof {
             break;
@@ -638,7 +650,7 @@ async fn read_history_content(
 }
 
 async fn history_page(
-    paths: &ServedPaths,
+    conn: &mut client::ClientConnection,
     service: &str,
     id: &str,
     offset: u64,
@@ -646,7 +658,7 @@ async fn history_page(
 ) -> Result<HistoryPage> {
     let remaining = snapshot_bytes.saturating_sub(offset);
     let limit = remaining.min(u64::from(DEFAULT_CHUNK_LIMIT)) as u32;
-    let chunk = client::history_chunk(paths, service, id, offset, limit).await?;
+    let chunk = conn.history_chunk(service, id, offset, limit).await?;
     if chunk.service != service || chunk.run_id != id || chunk.offset != offset {
         bail!("history response does not match the selected record")
     }

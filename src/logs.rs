@@ -12,7 +12,7 @@ use crate::config::{DEFAULT_LOG_MAX_BYTES, DEFAULT_LOG_MAX_FILES};
 
 mod display;
 
-use display::{LineCounter, SanitizedTail, logical_line_count};
+use display::{LineCounter, SanitizedTail, logical_line_count, safe_chunk_end};
 pub use display::{attach_snapshot_from_bytes, sanitize_log};
 
 pub const MEMORY_LOG_LIMIT: usize = 64 * 1024;
@@ -438,7 +438,10 @@ impl LogStore {
         let mut raw = vec![0_u8; read_length];
         let length = file.read(&mut raw)?;
         raw.truncate(length);
-        let next_offset = offset.saturating_add(length as u64);
+        let has_more = offset.saturating_add(raw.len() as u64) < total;
+        let usable = safe_chunk_end(&raw, has_more);
+        raw.truncate(usable);
+        let next_offset = offset.saturating_add(raw.len() as u64);
         Ok(LogChunk {
             next_offset,
             total,
@@ -551,12 +554,15 @@ fn memory_chunk(bytes: &[u8], offset: u64, limit: usize, total_lines: u64) -> io
             content: String::new(),
         });
     }
-    let raw: Vec<u8> = bytes
+    let mut raw: Vec<u8> = bytes
         .iter()
         .skip(offset as usize)
         .take(limit)
         .copied()
         .collect();
+    let has_more = offset.saturating_add(raw.len() as u64) < total;
+    let usable = safe_chunk_end(&raw, has_more);
+    raw.truncate(usable);
     let next_offset = offset.saturating_add(raw.len() as u64);
     Ok(LogChunk {
         next_offset,
@@ -744,6 +750,56 @@ mod tests {
                 3
             );
         }
+    }
+
+    #[test]
+    fn history_chunks_preserve_utf8_and_ansi_across_chunk_boundaries() {
+        for persist in [false, true] {
+            let directory = tempdir().expect("tempdir");
+            let mut store = LogStore::new(directory.path().to_path_buf());
+            store.begin_run(persist);
+
+            // Place a 3-byte UTF-8 char, a 4-byte emoji, a CSI sequence, and an OSC
+            // sequence right across chunk boundaries (limit = 24) so naive slicing would corrupt them.
+            let mut raw = Vec::new();
+            raw.extend_from_slice(&[b'A'; 23]); // 23 bytes
+            raw.extend_from_slice("中".as_bytes()); // bytes 23..26 (straddles 24)
+            raw.extend_from_slice(&[b'B'; 21]); // total 47 bytes
+            raw.extend_from_slice("🔥".as_bytes()); // bytes 47..51 (straddles 48)
+            raw.extend_from_slice(&[b'C'; 19]); // total 70 bytes
+            raw.extend_from_slice(b"\x1b[31mRED\x1b[0m"); // \x1b[31m straddles 72
+            raw.extend_from_slice(&[b'D'; 10]); // total 92 bytes
+            raw.extend_from_slice(b"\x1b]0;window title\x1b\\TAIL\n"); // OSC straddles 96
+            store.append(&raw);
+
+            let mut offset = 0_u64;
+            let mut assembled = String::new();
+            loop {
+                let chunk = store.read_chunk("latest", offset, 24).expect("chunk");
+                assembled.push_str(&chunk.content);
+                if chunk.eof {
+                    break;
+                }
+                assert!(
+                    chunk.next_offset > offset,
+                    "reader must make forward progress"
+                );
+                assert!(chunk.next_offset <= offset + 24);
+                offset = chunk.next_offset;
+            }
+            assert_eq!(assembled, sanitize_log(&raw));
+            assert!(!assembled.contains('\u{fffd}'));
+            assert!(!assembled.contains("31m"));
+            assert!(!assembled.contains("window title"));
+        }
+
+        // Unterminated escape longer than chunk limit must still make forward progress.
+        let directory = tempdir().expect("tempdir");
+        let mut store = LogStore::new(directory.path().to_path_buf());
+        store.begin_run(false);
+        store.append(b"\x1b]0;never-terminated-osc-payload");
+        let chunk = store.read_chunk("latest", 0, 8).expect("progress");
+        assert_eq!(chunk.next_offset, 8);
     }
 
     #[test]

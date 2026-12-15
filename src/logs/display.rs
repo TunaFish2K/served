@@ -207,6 +207,117 @@ pub fn sanitize_log(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&clean).into_owned()
 }
 
+/// Trim a non-EOF raw log slice so it does not cut across an ANSI escape
+/// sequence or a multi-byte UTF-8 character. Always returns at least 1 byte
+/// when `raw` is non-empty so paginated readers strictly make forward progress.
+pub(super) fn safe_chunk_end(raw: &[u8], has_more: bool) -> usize {
+    if !has_more || raw.is_empty() {
+        return raw.len();
+    }
+
+    let mut end = raw.len();
+    let mut index = 0;
+    while index < raw.len() {
+        let byte = raw[index];
+        if byte == 0x1b {
+            let start = index;
+            index += 1;
+            if index == raw.len() {
+                if start > 0 {
+                    end = start;
+                }
+                break;
+            }
+            if raw[index] == b']' {
+                index += 1;
+                let mut terminated = false;
+                while index < raw.len() {
+                    if raw[index] == 0x07 {
+                        index += 1;
+                        terminated = true;
+                        break;
+                    }
+                    if raw[index] == 0x1b {
+                        if index + 1 == raw.len() {
+                            break;
+                        }
+                        if raw[index + 1] == b'\\' {
+                            index += 2;
+                            terminated = true;
+                            break;
+                        }
+                    }
+                    index += 1;
+                }
+                if !terminated {
+                    if start > 0 {
+                        end = start;
+                    }
+                    break;
+                }
+            } else if raw[index] == b'[' {
+                index += 1;
+                let mut terminated = false;
+                while index < raw.len() {
+                    let final_byte = raw[index];
+                    index += 1;
+                    if (0x40..=0x7e).contains(&final_byte) {
+                        terminated = true;
+                        break;
+                    }
+                }
+                if !terminated {
+                    if start > 0 {
+                        end = start;
+                    }
+                    break;
+                }
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        if byte == 0x9b {
+            let start = index;
+            index += 1;
+            let mut terminated = false;
+            while index < raw.len() {
+                let final_byte = raw[index];
+                index += 1;
+                if (0x40..=0x7e).contains(&final_byte) {
+                    terminated = true;
+                    break;
+                }
+            }
+            if !terminated {
+                if start > 0 {
+                    end = start;
+                }
+                break;
+            }
+            continue;
+        }
+        index += 1;
+    }
+
+    // Back off an incomplete trailing UTF-8 codepoint (1..=3 bytes) without
+    // trimming down to 0.
+    let prefix = &raw[..end];
+    for back in 1..=3.min(prefix.len()) {
+        let start = prefix.len() - back;
+        if let Err(err) = std::str::from_utf8(&prefix[start..]) {
+            if err.valid_up_to() == 0 && err.error_len().is_none() {
+                if start > 0 {
+                    end = start;
+                }
+                break;
+            }
+        }
+    }
+
+    end
+}
+
 pub fn attach_snapshot_from_bytes(bytes: &[u8]) -> Vec<u8> {
     let cleaned = normalize_line_endings(&sanitize_log(bytes));
     let ended_with_newline = cleaned.ends_with('\n');

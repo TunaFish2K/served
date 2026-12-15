@@ -132,6 +132,93 @@ impl ClientConnection {
             ))),
         }
     }
+
+    pub async fn list(&mut self) -> Result<Vec<Service>> {
+        let data = self.rpc("list", Value::Null).await?;
+        #[derive(Deserialize)]
+        struct ListData {
+            services: Vec<Service>,
+        }
+        let parsed: ListData = serde_json::from_value(data).context("decode list response")?;
+        Ok(parsed.services)
+    }
+
+    pub async fn get(&mut self, name: &str) -> Result<Service> {
+        let data = self.rpc("get", json!({ "name": name })).await?;
+        decode_service_data(data)
+    }
+
+    pub async fn enable(&mut self, kind: EnableKind, path: &Path) -> Result<Service> {
+        let data = self
+            .rpc(
+                "enable",
+                json!({ "kind": kind, "path": path.display().to_string() }),
+            )
+            .await?;
+        decode_service_data(data)
+    }
+
+    pub async fn disable(&mut self, name: &str) -> Result<()> {
+        self.rpc("disable", json!({ "name": name })).await?;
+        Ok(())
+    }
+
+    pub async fn start(&mut self, name: &str) -> Result<Service> {
+        let data = self.rpc("start", json!({ "name": name })).await?;
+        decode_service_data(data)
+    }
+
+    pub async fn stop(&mut self, name: &str) -> Result<Service> {
+        let data = self.rpc("stop", json!({ "name": name })).await?;
+        decode_service_data(data)
+    }
+
+    pub async fn restart(&mut self, name: &str) -> Result<Service> {
+        let data = self.rpc("restart", json!({ "name": name })).await?;
+        decode_service_data(data)
+    }
+
+    pub async fn history_list(&mut self, name: &str) -> Result<(String, Vec<HistoryRecord>)> {
+        let data = self.rpc("history_list", json!({ "name": name })).await?;
+        #[derive(Deserialize)]
+        struct HistoryListData {
+            service: String,
+            records: Vec<HistoryRecord>,
+        }
+        let parsed: HistoryListData =
+            serde_json::from_value(data).context("decode history_list response")?;
+        Ok((parsed.service, parsed.records))
+    }
+
+    pub async fn history_chunk(
+        &mut self,
+        name: &str,
+        run_id: &str,
+        offset: u64,
+        limit: u32,
+    ) -> Result<HistoryChunkData> {
+        let data = self
+            .rpc(
+                "history_chunk",
+                json!({
+                    "name": name,
+                    "run_id": run_id,
+                    "offset": offset,
+                    "limit": limit,
+                }),
+            )
+            .await?;
+        serde_json::from_value(data).context("decode history_chunk response")
+    }
+
+    pub async fn resolve_name(&mut self, name: Option<String>, directory: &Path) -> Result<String> {
+        if let Some(name) = name {
+            return Ok(name);
+        }
+        let directory = fs::canonicalize(directory).context("canonicalize current directory")?;
+        let services = self.list().await?;
+        service_name_for_directory(&services, &directory)
+    }
 }
 
 pub struct WatchStream {
@@ -300,68 +387,41 @@ impl AttachWriter {
 }
 
 pub async fn list(paths: &ServedPaths) -> Result<Vec<Service>> {
-    let mut conn = ClientConnection::connect(paths).await?;
-    let data = conn.rpc("list", Value::Null).await?;
-    #[derive(Deserialize)]
-    struct ListData {
-        services: Vec<Service>,
-    }
-    let parsed: ListData = serde_json::from_value(data).context("decode list response")?;
-    Ok(parsed.services)
+    ClientConnection::connect(paths).await?.list().await
 }
 
 pub async fn get(paths: &ServedPaths, name: &str) -> Result<Service> {
-    let mut conn = ClientConnection::connect(paths).await?;
-    let data = conn.rpc("get", json!({ "name": name })).await?;
-    decode_service_data(data)
+    ClientConnection::connect(paths).await?.get(name).await
 }
 
 pub async fn enable(paths: &ServedPaths, kind: EnableKind, path: &Path) -> Result<Service> {
-    let mut conn = ClientConnection::connect(paths).await?;
-    let data = conn
-        .rpc(
-            "enable",
-            json!({ "kind": kind, "path": path.display().to_string() }),
-        )
-        .await?;
-    decode_service_data(data)
+    ClientConnection::connect(paths)
+        .await?
+        .enable(kind, path)
+        .await
 }
 
 pub async fn disable(paths: &ServedPaths, name: &str) -> Result<()> {
-    let mut conn = ClientConnection::connect(paths).await?;
-    conn.rpc("disable", json!({ "name": name })).await?;
-    Ok(())
+    ClientConnection::connect(paths).await?.disable(name).await
 }
 
 pub async fn start(paths: &ServedPaths, name: &str) -> Result<Service> {
-    let mut conn = ClientConnection::connect(paths).await?;
-    let data = conn.rpc("start", json!({ "name": name })).await?;
-    decode_service_data(data)
+    ClientConnection::connect(paths).await?.start(name).await
 }
 
 pub async fn stop(paths: &ServedPaths, name: &str) -> Result<Service> {
-    let mut conn = ClientConnection::connect(paths).await?;
-    let data = conn.rpc("stop", json!({ "name": name })).await?;
-    decode_service_data(data)
+    ClientConnection::connect(paths).await?.stop(name).await
 }
 
 pub async fn restart(paths: &ServedPaths, name: &str) -> Result<Service> {
-    let mut conn = ClientConnection::connect(paths).await?;
-    let data = conn.rpc("restart", json!({ "name": name })).await?;
-    decode_service_data(data)
+    ClientConnection::connect(paths).await?.restart(name).await
 }
 
 pub async fn history_list(paths: &ServedPaths, name: &str) -> Result<(String, Vec<HistoryRecord>)> {
-    let mut conn = ClientConnection::connect(paths).await?;
-    let data = conn.rpc("history_list", json!({ "name": name })).await?;
-    #[derive(Deserialize)]
-    struct HistoryListData {
-        service: String,
-        records: Vec<HistoryRecord>,
-    }
-    let parsed: HistoryListData =
-        serde_json::from_value(data).context("decode history_list response")?;
-    Ok((parsed.service, parsed.records))
+    ClientConnection::connect(paths)
+        .await?
+        .history_list(name)
+        .await
 }
 
 pub async fn history_chunk(
@@ -371,19 +431,10 @@ pub async fn history_chunk(
     offset: u64,
     limit: u32,
 ) -> Result<HistoryChunkData> {
-    let mut conn = ClientConnection::connect(paths).await?;
-    let data = conn
-        .rpc(
-            "history_chunk",
-            json!({
-                "name": name,
-                "run_id": run_id,
-                "offset": offset,
-                "limit": limit,
-            }),
-        )
-        .await?;
-    serde_json::from_value(data).context("decode history_chunk response")
+    ClientConnection::connect(paths)
+        .await?
+        .history_chunk(name, run_id, offset, limit)
+        .await
 }
 
 pub async fn watch(paths: &ServedPaths) -> Result<(Vec<Service>, WatchStream)> {

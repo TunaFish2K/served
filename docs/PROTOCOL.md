@@ -349,7 +349,7 @@
 
 | `event` | `data` | 语义 |
 |---|---|---|
-| `"attach_input"` | `{"chunk": string}` | 发往服务 PTY 的输入字节块（Base64）。`writable: false` 或空 `chunk`（`""`）时服务端静默忽略；Base64 非法时服务端发 `attach_closed`（`reason: "error"`）并断开 |
+| `"attach_input"` | `{"chunk": string}` | 发往服务 PTY 的输入字节块（Base64）。`writable: false` 或空 `chunk`（`""`）时服务端优先静默忽略（不做 Base64 解码）；其余场景 Base64 非法时服务端发 `attach_closed`（`reason: "error"`）并断开 |
 | `"attach_resize"` | `{"cols": number, "rows": number}` | 同步终端窗口尺寸（`cols > 0 && rows > 0`，`u16` 范围）。管道服务及 `syncRowsCols: false` 服务静默忽略；非法尺寸发 `attach_closed`（`reason: "error"`）并断开 |
 | `"attach_detach"` | `null` | 请求优雅分离；服务端释放附着状态、发 `attach_closed`（`reason: "detached"`）并关闭连接（客户端直接关闭 socket 也等价于分离） |
 

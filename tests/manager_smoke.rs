@@ -2906,3 +2906,94 @@ async fn attach_detach_allows_immediate_reattach_under_heavy_tty_output() {
     client::disable(&h.paths, "api").await.unwrap();
     h.shutdown().await;
 }
+
+#[tokio::test]
+async fn readonly_attach_silently_ignores_attach_input_before_base64_decode() {
+    let mut h = LifecycleHarness::new().await;
+    h.config(false, "printf 'pipe-ready\\n'; exec sleep 60", "never");
+    client::enable(&h.paths, EnableKind::Directory, &h.directory)
+        .await
+        .expect("enable pipe");
+    wait_for_output_tail(&h.paths, "api", "pipe-ready").await;
+
+    let stream = tokio::net::UnixStream::connect(h.paths.socket_path())
+        .await
+        .unwrap();
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = NdjsonReader::new(read_half);
+    write_ndjson(
+        &mut write_half,
+        &serde_json::json!({
+            "version": 1,
+            "id": "h",
+            "op": "hello",
+            "params": { "client": null }
+        }),
+        CLIENT_MAX_LINE_BYTES,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        reader.read_object(SERVER_MAX_LINE_BYTES).await.unwrap()["ok"],
+        true
+    );
+    write_ndjson(
+        &mut write_half,
+        &serde_json::json!({
+            "version": 1,
+            "id": "a",
+            "op": "attach",
+            "params": { "name": "api", "cols": null, "rows": null }
+        }),
+        CLIENT_MAX_LINE_BYTES,
+    )
+    .await
+    .unwrap();
+    let attach_resp = reader.read_object(SERVER_MAX_LINE_BYTES).await.unwrap();
+    assert_eq!(attach_resp["ok"], true);
+    assert_eq!(attach_resp["data"]["writable"], false);
+
+    // Send malformed Base64 on a read-only attach; server must ignore it and stay attached.
+    write_ndjson(
+        &mut write_half,
+        &serde_json::json!({
+            "version": 1,
+            "id": "in-bad",
+            "event": "attach_input",
+            "data": { "chunk": "%%%not-base64%%%" }
+        }),
+        CLIENT_MAX_LINE_BYTES,
+    )
+    .await
+    .unwrap();
+    write_ndjson(
+        &mut write_half,
+        &serde_json::json!({
+            "version": 1,
+            "id": "det",
+            "event": "attach_detach",
+            "data": null
+        }),
+        CLIENT_MAX_LINE_BYTES,
+    )
+    .await
+    .unwrap();
+
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let msg = reader
+                .read_object(SERVER_MAX_LINE_BYTES)
+                .await
+                .expect("expected attach_closed(detached)");
+            if msg.get("event").and_then(serde_json::Value::as_str) == Some("attach_closed") {
+                assert_eq!(msg["data"]["reason"], "detached");
+                break;
+            }
+        }
+    })
+    .await
+    .expect("attach_closed timeout");
+
+    client::disable(&h.paths, "api").await.unwrap();
+    h.shutdown().await;
+}

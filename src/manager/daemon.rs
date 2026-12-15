@@ -544,7 +544,7 @@ async fn run_attach_stream(
                         };
                         match event {
                             AttachClientEvent::AttachInput { chunk } => {
-                                if chunk.is_empty() {
+                                if !writable || chunk.is_empty() {
                                     continue;
                                 }
                                 let decoded = match decode_base64(&chunk) {
@@ -561,9 +561,6 @@ async fn run_attach_stream(
                                         return;
                                     }
                                 };
-                                if !writable {
-                                    continue;
-                                }
                                 if runner_write.write_all(&decoded).await.is_err() {
                                     send_attach_closed(&mut writer, AttachCloseReason::Eof, None)
                                         .await;

@@ -1731,6 +1731,8 @@ impl LifecycleHarness {
         };
         let daemon = DaemonGuard(Self::spawn(&home));
         wait_for_path(&paths.socket_path()).await;
+        wait_for_path(&paths.control_socket_path()).await;
+        wait_for_path(&paths.manager_generation()).await;
         Self {
             _root: root,
             home,

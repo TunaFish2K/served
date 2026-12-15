@@ -6,6 +6,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::Command,
+    sync::Arc,
     time::Duration,
 };
 
@@ -22,6 +23,7 @@ use tracing::{info, warn};
 use super::{
     AttachSetup, DaemonExit, ManagerState,
     watch_hub::{WatchHub, WatchSubscription},
+    watcher::RunnerUpdate,
 };
 use crate::{
     config::manager_environment,
@@ -36,26 +38,13 @@ use crate::{
     protocol::{
         ATTACH_CHUNK_MAX_RAW_BYTES, AttachClientEvent, AttachCloseReason, AttachOkData,
         AttachServerEvent, ClosingReason, ErrResponsePacket, OkResponsePacket, ProtocolError,
-        RequestOp, ServerMeta, Service, WatchEvent, decode_base64, encode_base64,
-        frame_error_to_response, parse_attach_client_event, parse_rpc_request,
+        RequestOp, ServerMeta, WatchEvent, decode_base64, encode_base64, frame_error_to_response,
+        parse_attach_client_event, parse_rpc_request,
     },
     runner_protocol::RunnerRequest,
 };
 
-enum ManagerCommand {
-    Request {
-        op: RequestOp,
-        reply: oneshot::Sender<std::result::Result<Value, ProtocolError>>,
-    },
-    Watch {
-        reply: oneshot::Sender<(Vec<Service>, WatchSubscription)>,
-    },
-    Attach {
-        name: String,
-        cols: Option<u16>,
-        rows: Option<u16>,
-        reply: oneshot::Sender<std::result::Result<AttachSetup, ProtocolError>>,
-    },
+enum LifecycleCommand {
     Shutdown {
         reply: oneshot::Sender<std::result::Result<(), String>>,
         finished: oneshot::Receiver<()>,
@@ -83,18 +72,69 @@ pub async fn run_daemon(paths: ServedPaths) -> Result<DaemonExit> {
     let mut sigchld = signal(SignalKind::child()).context("install SIGCHLD handler")?;
     let mut inherited = super::reaper::InheritedRunners::capture(&paths);
     inherited.reap();
-    let (commands, mut command_receiver) = mpsc::channel(64);
+    let (lifecycle_tx, mut lifecycle_rx) = mpsc::channel(16);
     let (runner_updates, mut runner_update_receiver) = mpsc::channel(256);
     let (closing_tx, closing_rx) = watch::channel::<Option<ClosingReason>>(None);
     let watch_hub = WatchHub::default();
-    let mut state = ManagerState::new(
+    let state = Arc::new(ManagerState::new(
         paths,
         manager_environment(),
         runner_updates,
         watch_hub.clone(),
-    );
+    ));
     state.restore_services().await;
     info!("served manager is ready");
+
+    // Dedicated accept loops prevent slow per-service operations from starving
+    // incoming connections or handshakes on either socket.
+    let public_accept = {
+        let state = state.clone();
+        let closing_rx = closing_rx.clone();
+        tokio::spawn(async move {
+            loop {
+                match public_listener.accept().await {
+                    Ok((stream, _)) => {
+                        let state = state.clone();
+                        let closing_rx = closing_rx.clone();
+                        tokio::spawn(async move {
+                            if let Err(error) =
+                                handle_public_connection(stream, state, closing_rx).await
+                            {
+                                warn!(%error, "manager connection ended with error");
+                            }
+                        });
+                    }
+                    Err(error) => {
+                        warn!(%error, "accept manager connection failed");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
+            }
+        })
+    };
+    let control_accept = {
+        let lifecycle_tx = lifecycle_tx.clone();
+        tokio::spawn(async move {
+            loop {
+                match control_listener.accept().await {
+                    Ok((stream, _)) => {
+                        let lifecycle_tx = lifecycle_tx.clone();
+                        tokio::spawn(async move {
+                            if let Err(error) =
+                                handle_control_connection(stream, lifecycle_tx).await
+                            {
+                                warn!(%error, "control connection ended with error");
+                            }
+                        });
+                    }
+                    Err(error) => {
+                        warn!(%error, "accept control connection failed");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
+            }
+        })
+    };
 
     let mut sigterm = signal(SignalKind::terminate()).context("install SIGTERM handler")?;
     let mut sigint = signal(SignalKind::interrupt()).context("install SIGINT handler")?;
@@ -103,66 +143,61 @@ pub async fn run_daemon(paths: ServedPaths) -> Result<DaemonExit> {
 
     loop {
         tokio::select! {
-            accepted = public_listener.accept() => {
-                let (stream, _) = accepted.context("accept manager connection")?;
-                let commands = commands.clone();
-                let closing_rx = closing_rx.clone();
-                tokio::spawn(async move {
-                    if let Err(error) = handle_public_connection(stream, commands, closing_rx).await {
-                        warn!(%error, "manager connection ended with error");
-                    }
-                });
-            }
-            accepted = control_listener.accept() => {
-                let (stream, _) = accepted.context("accept control connection")?;
-                let commands = commands.clone();
-                tokio::spawn(async move {
-                    if let Err(error) = handle_control_connection(stream, commands).await {
-                        warn!(%error, "control connection ended with error");
-                    }
-                });
-            }
-            Some(command) = command_receiver.recv() => match command {
-                ManagerCommand::Request { op, reply } => {
-                    let result = state.handle_request(op).await;
-                    let _ = reply.send(result);
-                }
-                ManagerCommand::Watch { reply } => {
-                    let subscription = state.subscribe_watch();
-                    let _ = reply.send(subscription);
-                }
-                ManagerCommand::Attach { name, cols, rows, reply } => {
-                    let _ = reply.send(state.prepare_attach(name, cols, rows).await);
-                }
-                ManagerCommand::Shutdown { reply, finished } => {
+            Some(command) = lifecycle_rx.recv() => match command {
+                LifecycleCommand::Shutdown { reply, finished } => {
+                    public_accept.abort();
+                    control_accept.abort();
                     notify_closing(&watch_hub, &closing_tx, ClosingReason::Shutdown).await;
+                    let _gate = state.lifecycle_gate.write().await;
                     let result = state.stop_all().await;
                     let _ = reply.send(result);
                     let _ = finished.await;
                     break;
                 }
-                ManagerCommand::Handoff { executable } => {
+                LifecycleCommand::Handoff { executable } => {
+                    public_accept.abort();
+                    control_accept.abort();
+                    let _gate = state.lifecycle_gate.write().await;
                     notify_closing(&watch_hub, &closing_tx, ClosingReason::Handoff).await;
                     handoff_executable = Some(executable);
                     break;
                 }
-                ManagerCommand::Relinquish => {
+                LifecycleCommand::Relinquish => {
+                    public_accept.abort();
+                    control_accept.abort();
+                    let _gate = state.lifecycle_gate.write().await;
                     notify_closing(&watch_hub, &closing_tx, ClosingReason::Relinquish).await;
                     relinquished = true;
                     break;
                 }
             },
             Some(update) = runner_update_receiver.recv() => {
-                state.handle_runner_update(update).await;
+                match update {
+                    RunnerUpdate::Status { name, generation, status } => {
+                        state.apply_runner_status(&name, generation, *status);
+                    }
+                    RunnerUpdate::Unavailable { name, generation, error } => {
+                        let state = state.clone();
+                        tokio::spawn(async move {
+                            state.recover_unavailable_runner(name, generation, error).await;
+                        });
+                    }
+                }
             }
             _ = sigchld.recv() => inherited.reap(),
             _ = sigterm.recv() => {
+                public_accept.abort();
+                control_accept.abort();
                 notify_closing(&watch_hub, &closing_tx, ClosingReason::Shutdown).await;
+                let _gate = state.lifecycle_gate.write().await;
                 let _ = state.stop_all().await;
                 break;
             }
             _ = sigint.recv() => {
+                public_accept.abort();
+                control_accept.abort();
                 notify_closing(&watch_hub, &closing_tx, ClosingReason::Shutdown).await;
+                let _gate = state.lifecycle_gate.write().await;
                 let _ = state.stop_all().await;
                 break;
             }
@@ -170,8 +205,10 @@ pub async fn run_daemon(paths: ServedPaths) -> Result<DaemonExit> {
         }
     }
 
-    drop(public_listener);
-    drop(control_listener);
+    public_accept.abort();
+    control_accept.abort();
+    let _ = public_accept.await;
+    let _ = control_accept.await;
     let _ = fs::remove_file(&public_socket_path);
     let _ = fs::remove_file(&control_socket_path);
     let _ = fs::remove_file(&generation_path);
@@ -268,7 +305,7 @@ fn write_generation(paths: &ServedPaths) -> Result<PathBuf> {
 
 async fn handle_public_connection(
     stream: UnixStream,
-    commands: mpsc::Sender<ManagerCommand>,
+    state: Arc<ManagerState>,
     closing_rx: watch::Receiver<Option<ClosingReason>>,
 ) -> Result<()> {
     let (read_half, mut write_half) = stream.into_split();
@@ -313,30 +350,14 @@ async fn handle_public_connection(
                 write_ndjson(&mut write_half, &response, SERVER_MAX_LINE_BYTES).await?;
             }
             RequestOp::Watch => {
-                let (reply, receiver) = oneshot::channel();
-                commands
-                    .send(ManagerCommand::Watch { reply })
-                    .await
-                    .context("subscribe watch")?;
-                let (services, subscription) =
-                    receiver.await.context("receive watch subscription")?;
+                let (services, subscription) = state.subscribe_watch();
                 let response = OkResponsePacket::new(request.id, json!({ "services": services }));
                 write_ndjson(&mut write_half, &response, SERVER_MAX_LINE_BYTES).await?;
                 run_watch_stream(reader, write_half, subscription).await;
                 return Ok(());
             }
             RequestOp::Attach { name, cols, rows } => {
-                let (reply, receiver) = oneshot::channel();
-                commands
-                    .send(ManagerCommand::Attach {
-                        name,
-                        cols,
-                        rows,
-                        reply,
-                    })
-                    .await
-                    .context("prepare attach")?;
-                match receiver.await.context("receive attach setup")? {
+                match state.prepare_attach(name, cols, rows).await {
                     Ok(setup) => {
                         let response = OkResponsePacket::new(
                             request.id,
@@ -356,23 +377,16 @@ async fn handle_public_connection(
                     }
                 }
             }
-            op => {
-                let (reply, receiver) = oneshot::channel();
-                commands
-                    .send(ManagerCommand::Request { op, reply })
-                    .await
-                    .context("send command to manager")?;
-                match receiver.await.context("receive manager response")? {
-                    Ok(data) => {
-                        let response = OkResponsePacket::new(request.id, data);
-                        write_ndjson(&mut write_half, &response, SERVER_MAX_LINE_BYTES).await?;
-                    }
-                    Err(error) => {
-                        let response = ErrResponsePacket::new(Some(request.id), error);
-                        write_ndjson(&mut write_half, &response, SERVER_MAX_LINE_BYTES).await?;
-                    }
+            op => match state.handle_request(op).await {
+                Ok(data) => {
+                    let response = OkResponsePacket::new(request.id, data);
+                    write_ndjson(&mut write_half, &response, SERVER_MAX_LINE_BYTES).await?;
                 }
-            }
+                Err(error) => {
+                    let response = ErrResponsePacket::new(Some(request.id), error);
+                    write_ndjson(&mut write_half, &response, SERVER_MAX_LINE_BYTES).await?;
+                }
+            },
         }
     }
 }
@@ -597,7 +611,7 @@ async fn send_attach_closed(
 
 async fn handle_control_connection(
     stream: UnixStream,
-    commands: mpsc::Sender<ManagerCommand>,
+    commands: mpsc::Sender<LifecycleCommand>,
 ) -> Result<()> {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = NdjsonReader::new(read_half);
@@ -649,7 +663,7 @@ async fn handle_control_connection(
                 let response = ControlOkResponse::new(request.id, Value::Null);
                 write_ndjson(&mut write_half, &response, SERVER_MAX_LINE_BYTES).await?;
                 commands
-                    .send(ManagerCommand::Handoff { executable })
+                    .send(LifecycleCommand::Handoff { executable })
                     .await
                     .context("request manager handoff")?;
                 return Ok(());
@@ -658,7 +672,7 @@ async fn handle_control_connection(
                 let response = ControlOkResponse::new(request.id, Value::Null);
                 write_ndjson(&mut write_half, &response, SERVER_MAX_LINE_BYTES).await?;
                 commands
-                    .send(ManagerCommand::Relinquish)
+                    .send(LifecycleCommand::Relinquish)
                     .await
                     .context("request manager relinquish")?;
                 return Ok(());
@@ -667,7 +681,7 @@ async fn handle_control_connection(
                 let (reply, receiver) = oneshot::channel();
                 let (finished_sender, finished_receiver) = oneshot::channel();
                 commands
-                    .send(ManagerCommand::Shutdown {
+                    .send(LifecycleCommand::Shutdown {
                         reply,
                         finished: finished_receiver,
                     })

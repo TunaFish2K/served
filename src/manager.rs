@@ -4,12 +4,17 @@ use std::{
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::Stdio,
+    sync::{Arc, Mutex as StdMutex},
     time::Duration,
 };
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
-use tokio::{sync::mpsc, task::JoinHandle, time::sleep};
+use tokio::{
+    sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock, mpsc},
+    task::JoinHandle,
+    time::sleep,
+};
 use tracing::{info, warn};
 
 use crate::{
@@ -118,13 +123,23 @@ impl ManagedService {
     }
 }
 
+struct ServiceRegistry {
+    services: HashMap<String, ManagedService>,
+    next_watcher_generation: u64,
+}
+
 struct ManagerState {
     paths: ServedPaths,
     base_environment: std::collections::BTreeMap<String, String>,
-    services: HashMap<String, ManagedService>,
     runner_updates: mpsc::Sender<RunnerUpdate>,
-    next_watcher_generation: u64,
     watch_hub: WatchHub,
+    /// Shared read guard for per-service operations; exclusive write guard for
+    /// daemon shutdown/handoff/relinquish so in-flight mutations finish cleanly.
+    lifecycle_gate: AsyncRwLock<()>,
+    /// Per-service async lock serializing mutations targeting the same service name.
+    service_locks: StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    /// Short-lived synchronous lock over the in-memory service map; never held across `.await`.
+    registry: StdMutex<ServiceRegistry>,
 }
 
 impl ManagerState {
@@ -137,26 +152,63 @@ impl ManagerState {
         Self {
             paths,
             base_environment,
-            services: HashMap::new(),
             runner_updates,
-            next_watcher_generation: 1,
             watch_hub,
+            lifecycle_gate: AsyncRwLock::new(()),
+            service_locks: StdMutex::new(HashMap::new()),
+            registry: StdMutex::new(ServiceRegistry {
+                services: HashMap::new(),
+                next_watcher_generation: 1,
+            }),
+        }
+    }
+
+    fn service_lock(&self, name: &str) -> Arc<AsyncMutex<()>> {
+        let mut locks = self
+            .service_locks
+            .lock()
+            .expect("service locks mutex poisoned");
+        locks
+            .entry(name.to_owned())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone()
+    }
+
+    fn prune_service_lock(&self, name: &str) {
+        let mut locks = self
+            .service_locks
+            .lock()
+            .expect("service locks mutex poisoned");
+        if locks
+            .get(name)
+            .is_some_and(|lock| Arc::strong_count(lock) == 1)
+        {
+            locks.remove(name);
         }
     }
 
     fn subscribe_watch(&self) -> (Vec<Service>, WatchSubscription) {
-        let subscription = self.watch_hub.subscribe();
-        let services = self.list_services();
+        let (mut services, subscription) = {
+            let registry = self.registry.lock().expect("registry mutex poisoned");
+            let subscription = self.watch_hub.subscribe();
+            let services: Vec<_> = registry
+                .services
+                .values()
+                .map(ManagedService::to_public)
+                .collect();
+            (services, subscription)
+        };
+        services.sort_by(|left, right| left.name.cmp(&right.name));
         (services, subscription)
     }
 
-    async fn restore_services(&mut self) {
+    async fn restore_services(&self) {
         self.restore_enabled().await;
         self.warn_legacy_run_artifacts();
         self.cleanup_orphan_runners().await;
     }
 
-    async fn restore_enabled(&mut self) {
+    async fn restore_enabled(&self) {
         let directory = self.paths.registry_dir();
         let entries = match fs::read_dir(&directory) {
             Ok(entries) => entries,
@@ -174,9 +226,15 @@ impl ManagerState {
             };
             match loaded {
                 Ok(service) if service.config.name == name => {
-                    if self.services.contains_key(&name) {
+                    let already_tracked = self
+                        .registry
+                        .lock()
+                        .expect("registry mutex poisoned")
+                        .services
+                        .contains_key(&name);
+                    if already_tracked {
                         warn!(service = %name, "ignoring duplicate enabled service");
-                    } else if let Err(error) = self.ensure_service(service).await {
+                    } else if let Err(error) = self.ensure_service_locked(service).await {
                         warn!(service = %name, error = %error.message, "cannot restore enabled service");
                     }
                 }
@@ -256,7 +314,10 @@ impl ManagerState {
         load_source(source, &self.base_environment).map_err(|error| error.to_string())
     }
 
-    async fn ensure_service(&mut self, service: LoadedService) -> Result<Service, ProtocolError> {
+    async fn ensure_service_locked(
+        &self,
+        service: LoadedService,
+    ) -> Result<Service, ProtocolError> {
         let name = service.config.name.clone();
         validate_target_name(&name)?;
         let runner_socket = self.ensure_runner_socket(&name).await?;
@@ -265,6 +326,9 @@ impl ManagerState {
             return Ok(self.track_service(service, runner_socket, status));
         }
         let preserve_stop = self
+            .registry
+            .lock()
+            .expect("registry mutex poisoned")
             .services
             .get(&name)
             .is_some_and(|service| service.status.manually_stopped);
@@ -305,14 +369,15 @@ impl ManagerState {
     }
 
     fn track_service(
-        &mut self,
+        &self,
         service: LoadedService,
         runner_socket: PathBuf,
         status: RunnerStatus,
     ) -> Service {
         let name = service.config.name.clone();
-        let watcher_generation = self.next_watcher_generation;
-        self.next_watcher_generation = self.next_watcher_generation.wrapping_add(1).max(1);
+        let mut registry = self.registry.lock().expect("registry mutex poisoned");
+        let watcher_generation = registry.next_watcher_generation;
+        registry.next_watcher_generation = registry.next_watcher_generation.wrapping_add(1).max(1);
         let watcher = watcher::spawn(
             runner_socket.clone(),
             name.clone(),
@@ -327,7 +392,7 @@ impl ManagerState {
             watcher,
         };
         let snapshot = managed.to_public();
-        if let Some(previous) = self.services.insert(name, managed) {
+        if let Some(previous) = registry.services.insert(name, managed) {
             previous.watcher.abort();
         }
         self.watch_hub.publish_updated(snapshot.clone());
@@ -418,7 +483,7 @@ impl ManagerState {
         }
     }
 
-    async fn handle_request(&mut self, op: RequestOp) -> Result<Value, ProtocolError> {
+    async fn handle_request(&self, op: RequestOp) -> Result<Value, ProtocolError> {
         match op {
             RequestOp::List => Ok(json!({ "services": self.list_services() })),
             RequestOp::Get { name } => {
@@ -467,7 +532,10 @@ impl ManagerState {
 
     fn get_service(&self, name: &str) -> Result<Service, ProtocolError> {
         validate_target_name(name)?;
-        self.services
+        self.registry
+            .lock()
+            .expect("registry mutex poisoned")
+            .services
             .get(name)
             .map(ManagedService::to_public)
             .ok_or_else(|| ProtocolError::service_not_found(name))
@@ -475,17 +543,17 @@ impl ManagerState {
 
     async fn history_list(&self, name: &str) -> Result<Vec<HistoryRecord>, ProtocolError> {
         validate_target_name(name)?;
-        let service = self
+        let runner_socket = self
+            .registry
+            .lock()
+            .expect("registry mutex poisoned")
             .services
             .get(name)
+            .map(|service| service.runner_socket.clone())
             .ok_or_else(|| ProtocolError::service_not_found(name))?;
-        match crate::runner_protocol::request(
-            &service.runner_socket,
-            name,
-            RunnerRequest::HistoryList,
-        )
-        .await
-        .map_err(|error| ProtocolError::runner_unavailable(name, error.message))?
+        match crate::runner_protocol::request(&runner_socket, name, RunnerRequest::HistoryList)
+            .await
+            .map_err(|error| ProtocolError::runner_unavailable(name, error.message))?
         {
             RunnerResponse::HistoryList { records } => Ok(records
                 .into_iter()
@@ -511,12 +579,16 @@ impl ManagerState {
         limit: u32,
     ) -> Result<HistoryChunkData, ProtocolError> {
         validate_target_name(name)?;
-        let service = self
+        let runner_socket = self
+            .registry
+            .lock()
+            .expect("registry mutex poisoned")
             .services
             .get(name)
+            .map(|service| service.runner_socket.clone())
             .ok_or_else(|| ProtocolError::service_not_found(name))?;
         match crate::runner_protocol::request(
-            &service.runner_socket,
+            &runner_socket,
             name,
             RunnerRequest::HistoryChunk {
                 id: run_id.clone(),
@@ -561,7 +633,8 @@ impl ManagerState {
         }
     }
 
-    async fn enable(&mut self, kind: EnableKind, path: PathBuf) -> Result<Service, ProtocolError> {
+    async fn enable(&self, kind: EnableKind, path: PathBuf) -> Result<Service, ProtocolError> {
+        let _gate = self.lifecycle_gate.read().await;
         let path_str = path.display().to_string();
         if !path.is_absolute() {
             return Err(ProtocolError::invalid_request(
@@ -623,6 +696,8 @@ impl ManagerState {
         let service = load_source(&source, &self.base_environment)
             .map_err(|error| ProtocolError::invalid_config(Some(&path_str), error.to_string()))?;
         let name = service.config.name.clone();
+        let lock = self.service_lock(&name);
+        let _service_guard = lock.lock().await;
         let link = self.paths.registry_dir().join(&name);
         if let Ok(metadata) = fs::symlink_metadata(&link) {
             if !metadata.file_type().is_symlink() {
@@ -639,7 +714,13 @@ impl ManagerState {
                 format!("service name {name:?} is already enabled"),
             ));
         }
-        if self.services.contains_key(&name) {
+        if self
+            .registry
+            .lock()
+            .expect("registry mutex poisoned")
+            .services
+            .contains_key(&name)
+        {
             return Err(ProtocolError::service_already_exists(
                 &name,
                 format!("service name {name:?} is already managed"),
@@ -651,7 +732,7 @@ impl ManagerState {
         symlink(target, &link).map_err(|error| {
             ProtocolError::internal_error(format!("create enable link {}: {error}", link.display()))
         })?;
-        match self.ensure_service(service).await {
+        match self.ensure_service_locked(service).await {
             Ok(snapshot) => {
                 info!(path = %target.display(), "service enabled");
                 Ok(snapshot)
@@ -667,32 +748,51 @@ impl ManagerState {
         }
     }
 
-    async fn disable(&mut self, name: &str) -> Result<(), ProtocolError> {
+    async fn disable(&self, name: &str) -> Result<(), ProtocolError> {
         validate_target_name(name)?;
-        let socket = self
-            .services
-            .get(name)
-            .map(|service| service.runner_socket.clone())
-            .ok_or_else(|| ProtocolError::service_not_found(name))?;
-        stop_runner(&socket, name)
-            .await
-            .map_err(|message| ProtocolError::runner_unavailable(name, message))?;
-        let link = self.paths.registry_dir().join(name);
-        fs::remove_file(&link).map_err(|error| {
-            ProtocolError::internal_error(format!("remove enable link: {error}"))
-        })?;
-        if let Some(service) = self.services.remove(name) {
-            service.watcher.abort();
-        }
-        let _ = fs::remove_dir(self.paths.runner_dir(name));
-        self.watch_hub.publish_removed(name);
-        info!(service = %name, "service removed");
-        Ok(())
+        let _gate = self.lifecycle_gate.read().await;
+        let result = {
+            let lock = self.service_lock(name);
+            let _service_guard = lock.lock().await;
+            let socket = self
+                .registry
+                .lock()
+                .expect("registry mutex poisoned")
+                .services
+                .get(name)
+                .map(|service| service.runner_socket.clone())
+                .ok_or_else(|| ProtocolError::service_not_found(name))?;
+            stop_runner(&socket, name)
+                .await
+                .map_err(|message| ProtocolError::runner_unavailable(name, message))?;
+            let link = self.paths.registry_dir().join(name);
+            fs::remove_file(&link).map_err(|error| {
+                ProtocolError::internal_error(format!("remove enable link: {error}"))
+            })?;
+            {
+                let mut registry = self.registry.lock().expect("registry mutex poisoned");
+                if let Some(service) = registry.services.remove(name) {
+                    service.watcher.abort();
+                }
+                self.watch_hub.publish_removed(name);
+            }
+            let _ = fs::remove_dir(self.paths.runner_dir(name));
+            info!(service = %name, "service removed");
+            Ok(())
+        };
+        self.prune_service_lock(name);
+        result
     }
 
-    async fn stop_service(&mut self, name: &str) -> Result<Service, ProtocolError> {
+    async fn stop_service(&self, name: &str) -> Result<Service, ProtocolError> {
         validate_target_name(name)?;
+        let _gate = self.lifecycle_gate.read().await;
+        let lock = self.service_lock(name);
+        let _service_guard = lock.lock().await;
         let service = self
+            .registry
+            .lock()
+            .expect("registry mutex poisoned")
             .services
             .get(name)
             .ok_or_else(|| ProtocolError::service_not_found(name))?
@@ -718,9 +818,18 @@ impl ManagerState {
         Ok(self.track_service(service, socket, status))
     }
 
-    async fn restart(&mut self, name: &str, start_only: bool) -> Result<Service, ProtocolError> {
+    async fn restart(&self, name: &str, start_only: bool) -> Result<Service, ProtocolError> {
         validate_target_name(name)?;
-        if !self.services.contains_key(name) {
+        let _gate = self.lifecycle_gate.read().await;
+        let lock = self.service_lock(name);
+        let _service_guard = lock.lock().await;
+        if !self
+            .registry
+            .lock()
+            .expect("registry mutex poisoned")
+            .services
+            .contains_key(name)
+        {
             return Err(ProtocolError::service_not_found(name));
         }
         if start_only {
@@ -732,7 +841,11 @@ impl ManagerState {
                     | RunnerServiceState::Running
                     | RunnerServiceState::Restarting
             ) {
-                let managed = self.services.get_mut(name).unwrap();
+                let mut registry = self.registry.lock().expect("registry mutex poisoned");
+                let managed = registry
+                    .services
+                    .get_mut(name)
+                    .ok_or_else(|| ProtocolError::service_not_found(name))?;
                 managed.status = status;
                 let snapshot = managed.to_public();
                 self.watch_hub.publish_updated(snapshot.clone());
@@ -780,24 +893,29 @@ impl ManagerState {
     }
 
     async fn prepare_attach(
-        &mut self,
+        &self,
         name: String,
         cols: Option<u16>,
         rows: Option<u16>,
     ) -> Result<AttachSetup, ProtocolError> {
         validate_target_name(&name)?;
+        let _gate = self.lifecycle_gate.read().await;
         let (socket, tty) = {
-            let service = self
+            let registry = self.registry.lock().expect("registry mutex poisoned");
+            let service = registry
                 .services
                 .get(&name)
                 .ok_or_else(|| ProtocolError::service_not_found(&name))?;
             (service.runner_socket.clone(), service.definition.config.tty)
         };
         let status = self.fetch_runner_status(&socket, &name).await?;
-        if let Some(service) = self.services.get_mut(&name) {
-            if service.status != status {
-                service.status = status.clone();
-                self.watch_hub.publish_updated(service.to_public());
+        {
+            let mut registry = self.registry.lock().expect("registry mutex poisoned");
+            if let Some(service) = registry.services.get_mut(&name) {
+                if service.status != status {
+                    service.status = status.clone();
+                    self.watch_hub.publish_updated(service.to_public());
+                }
             }
         }
         if !matches!(status.state, RunnerServiceState::Running) || status.pid.is_none() {
@@ -877,12 +995,18 @@ impl ManagerState {
         }
     }
 
-    async fn stop_all(&mut self) -> Result<(), String> {
-        let services: Vec<_> = self
-            .services
-            .iter()
-            .map(|(name, service)| (name.clone(), service.runner_socket.clone()))
-            .collect();
+    async fn stop_all(&self) -> Result<(), String> {
+        let services: Vec<_> = {
+            let mut registry = self.registry.lock().expect("registry mutex poisoned");
+            registry
+                .services
+                .drain()
+                .map(|(name, service)| {
+                    service.watcher.abort();
+                    (name, service.runner_socket)
+                })
+                .collect()
+        };
         let mut first_error = None;
         for (name, socket) in services {
             if let Err(error) = stop_runner(&socket, &name).await {
@@ -892,49 +1016,47 @@ impl ManagerState {
                 }
             }
         }
-        for service in self.services.drain().map(|(_, service)| service) {
-            service.watcher.abort();
-        }
         first_error.map_or(Ok(()), Err)
     }
 
-    async fn handle_runner_update(&mut self, update: RunnerUpdate) {
-        match update {
-            RunnerUpdate::Status {
-                name,
-                generation,
-                status,
-            } => {
-                let Some(service) = self.services.get_mut(&name) else {
-                    return;
-                };
-                if service.watcher_generation == generation && service.status != *status {
-                    service.status = *status;
-                    self.watch_hub.publish_updated(service.to_public());
-                }
+    fn apply_runner_status(&self, name: &str, generation: u64, status: RunnerStatus) {
+        let mut registry = self.registry.lock().expect("registry mutex poisoned");
+        let Some(service) = registry.services.get_mut(name) else {
+            return;
+        };
+        if service.watcher_generation == generation && service.status != status {
+            service.status = status;
+            self.watch_hub.publish_updated(service.to_public());
+        }
+    }
+
+    async fn recover_unavailable_runner(&self, name: String, generation: u64, error: String) {
+        let Ok(_gate) = self.lifecycle_gate.try_read() else {
+            return;
+        };
+        let lock = self.service_lock(&name);
+        let _service_guard = lock.lock().await;
+        let definition = {
+            let registry = self.registry.lock().expect("registry mutex poisoned");
+            let Some(service) = registry.services.get(&name) else {
+                return;
+            };
+            if service.watcher_generation != generation {
+                return;
             }
-            RunnerUpdate::Unavailable {
-                name,
-                generation,
-                error,
-            } => {
-                let Some(service) = self.services.get(&name) else {
-                    return;
-                };
-                if service.watcher_generation != generation {
-                    return;
-                }
-                let definition = service.definition.clone();
-                match self.ensure_service(definition).await {
-                    Ok(_) => warn!(service = %name, "recreated unavailable runner"),
-                    Err(recovery_error) => {
-                        warn!(service = %name, %error, recovery_error = %recovery_error.message, "runner unavailable");
-                        if let Some(service) = self.services.get_mut(&name) {
-                            service.status.state = RunnerServiceState::Failed;
-                            service.status.pid = None;
-                            service.status.attach_active = false;
-                            self.watch_hub.publish_updated(service.to_public());
-                        }
+            service.definition.clone()
+        };
+        match self.ensure_service_locked(definition).await {
+            Ok(_) => warn!(service = %name, "recreated unavailable runner"),
+            Err(recovery_error) => {
+                warn!(service = %name, %error, recovery_error = %recovery_error.message, "runner unavailable");
+                let mut registry = self.registry.lock().expect("registry mutex poisoned");
+                if let Some(service) = registry.services.get_mut(&name) {
+                    if service.watcher_generation == generation {
+                        service.status.state = RunnerServiceState::Failed;
+                        service.status.pid = None;
+                        service.status.attach_active = false;
+                        self.watch_hub.publish_updated(service.to_public());
                     }
                 }
             }
@@ -950,7 +1072,13 @@ impl ManagerState {
             if validate_target_name(&name).is_err() {
                 continue;
             }
-            if self.services.contains_key(&name)
+            let tracked = self
+                .registry
+                .lock()
+                .expect("registry mutex poisoned")
+                .services
+                .contains_key(&name);
+            if tracked
                 || fs::symlink_metadata(self.paths.registry_dir().join(&name)).is_ok()
                 || has_legacy_run_artifact(&self.paths, &name)
             {
@@ -966,6 +1094,9 @@ impl ManagerState {
 
     fn list_services(&self) -> Vec<Service> {
         let mut services: Vec<_> = self
+            .registry
+            .lock()
+            .expect("registry mutex poisoned")
             .services
             .values()
             .map(ManagedService::to_public)

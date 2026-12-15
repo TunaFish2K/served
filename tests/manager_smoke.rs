@@ -2802,3 +2802,49 @@ async fn public_protocol_v1_attach_inline_resize_detach_and_error_close() {
     client::disable(&h.paths, "api").await.unwrap();
     h.shutdown().await;
 }
+
+#[tokio::test]
+async fn slow_stop_does_not_block_accept_or_concurrent_reads() {
+    let mut h = LifecycleHarness::new().await;
+    // Ignore SIGTERM in the shell itself so `stop` waits the full 5s termination timeout.
+    h.config(
+        false,
+        "trap '' TERM; printf 'stubborn-ready\\n'; while :; do sleep 1; done",
+        "never",
+    );
+    client::enable(&h.paths, EnableKind::Directory, &h.directory)
+        .await
+        .expect("enable stubborn");
+    wait_for_output_tail(&h.paths, "api", "stubborn-ready").await;
+
+    let mut ready_conn = ClientConnection::connect(&h.paths)
+        .await
+        .expect("pre-connected ready client");
+
+    let stop_paths = h.paths.clone();
+    let stop_task = tokio::spawn(async move { client::stop(&stop_paths, "api").await });
+    // Give `stop` time to enter the 5s runner termination wait.
+    sleep(Duration::from_millis(300)).await;
+
+    let start = std::time::Instant::now();
+    let list_data = timeout(
+        Duration::from_secs(1),
+        ready_conn.rpc("list", serde_json::Value::Null),
+    )
+    .await
+    .expect("ready connection list must not be blocked by slow stop")
+    .expect("list ok");
+    assert_eq!(list_data["services"].as_array().unwrap().len(), 1);
+
+    let service = timeout(Duration::from_secs(1), client::get(&h.paths, "api"))
+        .await
+        .expect("fresh connection accept+hello+get must not be blocked by slow stop")
+        .expect("get ok");
+    assert_eq!(service.name, "api");
+    assert!(start.elapsed() < Duration::from_secs(2));
+
+    let stopped = stop_task.await.unwrap().expect("stop completes");
+    assert_eq!(stopped.state, ServiceState::Stopped);
+    client::disable(&h.paths, "api").await.unwrap();
+    h.shutdown().await;
+}

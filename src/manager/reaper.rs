@@ -137,7 +137,15 @@ mod tests {
         assert!(!process::matches(pid, None));
         let mut inherited = InheritedRunners::capture(&paths);
         assert_eq!(inherited.0.len(), 1);
-        inherited.reap();
+        // On macOS/XNU, proc_pidinfo can stop exposing an exiting child slightly
+        // before waitpid(WNOHANG) observes SZOMB. Poll until the exit finishes.
+        let reap_deadline = Instant::now() + Duration::from_secs(3);
+        while !inherited.0.is_empty() && Instant::now() < reap_deadline {
+            inherited.reap();
+            if !inherited.0.is_empty() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
         assert!(inherited.0.is_empty());
         assert_eq!(
             child.wait().unwrap_err().raw_os_error(),

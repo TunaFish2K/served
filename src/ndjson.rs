@@ -98,26 +98,51 @@ impl<R: AsyncRead + Unpin> NdjsonReader<R> {
     }
 }
 
-pub async fn write_ndjson<W, T>(writer: &mut W, value: &T, max_bytes: usize) -> io::Result<()>
+#[derive(Debug)]
+pub enum FrameWriteError {
+    FrameTooLarge { actual: usize, max_bytes: usize },
+    Io(io::Error),
+}
+
+pub async fn write_ndjson_checked<W, T>(
+    writer: &mut W,
+    value: &T,
+    max_bytes: usize,
+) -> Result<(), FrameWriteError>
 where
     W: AsyncWrite + Unpin,
     T: Serialize,
 {
     let mut bytes = serde_json::to_vec(value)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        .map_err(|error| FrameWriteError::Io(io::Error::new(io::ErrorKind::InvalidData, error)))?;
     bytes.push(b'\n');
     if bytes.len() > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "NDJSON frame size {} exceeds maximum {} bytes",
-                bytes.len(),
-                max_bytes
-            ),
-        ));
+        return Err(FrameWriteError::FrameTooLarge {
+            actual: bytes.len(),
+            max_bytes,
+        });
     }
-    writer.write_all(&bytes).await?;
-    writer.flush().await
+    writer
+        .write_all(&bytes)
+        .await
+        .map_err(FrameWriteError::Io)?;
+    writer.flush().await.map_err(FrameWriteError::Io)
+}
+
+pub async fn write_ndjson<W, T>(writer: &mut W, value: &T, max_bytes: usize) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+    T: Serialize,
+{
+    write_ndjson_checked(writer, value, max_bytes)
+        .await
+        .map_err(|error| match error {
+            FrameWriteError::FrameTooLarge { actual, max_bytes } => io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("NDJSON frame size {actual} exceeds maximum {max_bytes} bytes"),
+            ),
+            FrameWriteError::Io(io_error) => io_error,
+        })
 }
 
 /// Generate an opaque non-empty packet identifier (UUIDv4 format).
@@ -265,5 +290,21 @@ mod tests {
             obj.get("chunk").and_then(Value::as_str),
             Some(payload.as_str())
         );
+    }
+
+    #[tokio::test]
+    async fn write_ndjson_checked_reports_oversized_frames_distinctly() {
+        let (mut writer, _reader) = tokio::io::duplex(64);
+        let value = serde_json::json!({ "big": "0123456789abcdef" });
+        let err = write_ndjson_checked(&mut writer, &value, 16)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            FrameWriteError::FrameTooLarge {
+                actual,
+                max_bytes: 16
+            } if actual > 16
+        ));
     }
 }

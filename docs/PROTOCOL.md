@@ -320,7 +320,7 @@
 |---|---|---|
 | `"service_updated"` | `{"service": Service}` | 服务新增（`enable`）或任意字段变更，客户端按 `service.name` 做幂等 upsert |
 | `"service_removed"` | `{"name": string}` | 服务已被 `disable` 移除 |
-| `"manager_closing"` | `{"reason": "shutdown" \| "handoff" \| "relinquish"}` | manager 即将关闭或移交；`handoff`/`relinquish` 提示客户端可短暂退避后重连 |
+| `"manager_closing"` | `{"reason": "shutdown" \| "handoff" \| "relinquish"}` | manager 即将关闭或移交；`handoff`/`relinquish` 提示客户端可短暂退避后重连（若连接严重背压阻塞超过有界刷新上限，服务端仍会关闭连接，客户端应同样将意外 EOF 视为可重连信号） |
 
 **状态合并与慢客户端语义（State-based Coalescing）**：
 

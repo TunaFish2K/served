@@ -6,17 +6,21 @@ use std::{
     },
     path::{Path, PathBuf},
     process::Command,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
+use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
     signal::unix::{SignalKind, signal},
-    sync::{mpsc, oneshot, watch},
+    sync::{Notify, mpsc, oneshot, watch},
 };
 use tracing::{info, warn};
 
@@ -32,7 +36,8 @@ use crate::{
         parse_control_request,
     },
     ndjson::{
-        CLIENT_MAX_LINE_BYTES, FrameReadError, NdjsonReader, SERVER_MAX_LINE_BYTES, write_ndjson,
+        CLIENT_MAX_LINE_BYTES, FrameReadError, FrameWriteError, NdjsonReader,
+        SERVER_MAX_LINE_BYTES, write_ndjson, write_ndjson_checked,
     },
     paths::ServedPaths,
     protocol::{
@@ -43,6 +48,45 @@ use crate::{
     },
     runner_protocol::{RunnerRequest, RunnerResponse},
 };
+
+const CLOSING_FLUSH_TIMEOUT: Duration = Duration::from_millis(500);
+
+#[derive(Default)]
+struct ActiveStreamTracker {
+    count: AtomicUsize,
+    notify: Notify,
+}
+
+struct ActiveStreamGuard {
+    tracker: Arc<ActiveStreamTracker>,
+}
+
+impl ActiveStreamTracker {
+    fn enter(self: &Arc<Self>) -> ActiveStreamGuard {
+        self.count.fetch_add(1, Ordering::AcqRel);
+        ActiveStreamGuard {
+            tracker: self.clone(),
+        }
+    }
+
+    async fn wait_for_zero(&self) {
+        loop {
+            let notified = self.notify.notified();
+            if self.count.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        if self.tracker.count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.tracker.notify.notify_waiters();
+        }
+    }
+}
 
 enum LifecycleCommand {
     Shutdown {
@@ -75,6 +119,7 @@ pub async fn run_daemon(paths: ServedPaths) -> Result<DaemonExit> {
     let (lifecycle_tx, mut lifecycle_rx) = mpsc::channel(16);
     let (runner_updates, mut runner_update_receiver) = mpsc::channel(256);
     let (closing_tx, closing_rx) = watch::channel::<Option<ClosingReason>>(None);
+    let active_streams = Arc::new(ActiveStreamTracker::default());
     let watch_hub = WatchHub::default();
     let state = Arc::new(ManagerState::new(
         paths,
@@ -90,15 +135,18 @@ pub async fn run_daemon(paths: ServedPaths) -> Result<DaemonExit> {
     let public_accept = {
         let state = state.clone();
         let closing_rx = closing_rx.clone();
+        let active_streams = active_streams.clone();
         tokio::spawn(async move {
             loop {
                 match public_listener.accept().await {
                     Ok((stream, _)) => {
                         let state = state.clone();
                         let closing_rx = closing_rx.clone();
+                        let active_streams = active_streams.clone();
                         tokio::spawn(async move {
                             if let Err(error) =
-                                handle_public_connection(stream, state, closing_rx).await
+                                handle_public_connection(stream, state, closing_rx, active_streams)
+                                    .await
                             {
                                 warn!(%error, "manager connection ended with error");
                             }
@@ -147,7 +195,13 @@ pub async fn run_daemon(paths: ServedPaths) -> Result<DaemonExit> {
                 LifecycleCommand::Shutdown { reply, finished } => {
                     public_accept.abort();
                     control_accept.abort();
-                    notify_closing(&watch_hub, &closing_tx, ClosingReason::Shutdown).await;
+                    notify_closing(
+                        &watch_hub,
+                        &closing_tx,
+                        &active_streams,
+                        ClosingReason::Shutdown,
+                    )
+                    .await;
                     let _gate = state.lifecycle_gate.write().await;
                     let result = state.stop_all().await;
                     let _ = reply.send(result);
@@ -158,7 +212,13 @@ pub async fn run_daemon(paths: ServedPaths) -> Result<DaemonExit> {
                     public_accept.abort();
                     control_accept.abort();
                     let _gate = state.lifecycle_gate.write().await;
-                    notify_closing(&watch_hub, &closing_tx, ClosingReason::Handoff).await;
+                    notify_closing(
+                        &watch_hub,
+                        &closing_tx,
+                        &active_streams,
+                        ClosingReason::Handoff,
+                    )
+                    .await;
                     handoff_executable = Some(executable);
                     break;
                 }
@@ -166,7 +226,13 @@ pub async fn run_daemon(paths: ServedPaths) -> Result<DaemonExit> {
                     public_accept.abort();
                     control_accept.abort();
                     let _gate = state.lifecycle_gate.write().await;
-                    notify_closing(&watch_hub, &closing_tx, ClosingReason::Relinquish).await;
+                    notify_closing(
+                        &watch_hub,
+                        &closing_tx,
+                        &active_streams,
+                        ClosingReason::Relinquish,
+                    )
+                    .await;
                     relinquished = true;
                     break;
                 }
@@ -188,7 +254,13 @@ pub async fn run_daemon(paths: ServedPaths) -> Result<DaemonExit> {
             _ = sigterm.recv() => {
                 public_accept.abort();
                 control_accept.abort();
-                notify_closing(&watch_hub, &closing_tx, ClosingReason::Shutdown).await;
+                notify_closing(
+                    &watch_hub,
+                    &closing_tx,
+                    &active_streams,
+                    ClosingReason::Shutdown,
+                )
+                .await;
                 let _gate = state.lifecycle_gate.write().await;
                 let _ = state.stop_all().await;
                 break;
@@ -196,7 +268,13 @@ pub async fn run_daemon(paths: ServedPaths) -> Result<DaemonExit> {
             _ = sigint.recv() => {
                 public_accept.abort();
                 control_accept.abort();
-                notify_closing(&watch_hub, &closing_tx, ClosingReason::Shutdown).await;
+                notify_closing(
+                    &watch_hub,
+                    &closing_tx,
+                    &active_streams,
+                    ClosingReason::Shutdown,
+                )
+                .await;
                 let _gate = state.lifecycle_gate.write().await;
                 let _ = state.stop_all().await;
                 break;
@@ -225,12 +303,14 @@ pub async fn run_daemon(paths: ServedPaths) -> Result<DaemonExit> {
 async fn notify_closing(
     watch_hub: &WatchHub,
     closing_tx: &watch::Sender<Option<ClosingReason>>,
+    active_streams: &ActiveStreamTracker,
     reason: ClosingReason,
 ) {
     watch_hub.broadcast_closing(reason);
     let _ = closing_tx.send(Some(reason));
-    // Give active watch/attach tasks a brief window to flush their closing frames.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Wait actively until all watch/attach tasks flush their closing frames,
+    // bounded by CLOSING_FLUSH_TIMEOUT so stalled peers cannot block shutdown.
+    let _ = tokio::time::timeout(CLOSING_FLUSH_TIMEOUT, active_streams.wait_for_zero()).await;
 }
 
 fn bootstrap_paths(paths: &ServedPaths) -> Result<()> {
@@ -303,10 +383,37 @@ fn write_generation(paths: &ServedPaths) -> Result<PathBuf> {
     Ok(generation_path)
 }
 
+async fn write_rpc_ok<D: Serialize>(
+    write_half: &mut tokio::net::unix::OwnedWriteHalf,
+    request_id: String,
+    data: D,
+) -> Result<bool> {
+    let response = OkResponsePacket::new(request_id.clone(), data);
+    match write_ndjson_checked(write_half, &response, SERVER_MAX_LINE_BYTES).await {
+        Ok(()) => Ok(true),
+        Err(FrameWriteError::FrameTooLarge { actual, max_bytes }) => {
+            warn!(
+                actual,
+                max_bytes, "RPC response exceeds SERVER_MAX_LINE_BYTES; returning internal_error"
+            );
+            let error_response = ErrResponsePacket::new(
+                Some(request_id),
+                ProtocolError::internal_error(format!(
+                    "response frame size {actual} exceeds maximum {max_bytes} bytes"
+                )),
+            );
+            write_ndjson(write_half, &error_response, SERVER_MAX_LINE_BYTES).await?;
+            Ok(false)
+        }
+        Err(FrameWriteError::Io(error)) => Err(error.into()),
+    }
+}
+
 async fn handle_public_connection(
     stream: UnixStream,
     state: Arc<ManagerState>,
     closing_rx: watch::Receiver<Option<ClosingReason>>,
+    active_streams: Arc<ActiveStreamTracker>,
 ) -> Result<()> {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = NdjsonReader::new(read_half);
@@ -338,7 +445,8 @@ async fn handle_public_connection(
         match request.op {
             RequestOp::Hello { .. } => {
                 handshake_done = true;
-                let response = OkResponsePacket::new(
+                write_rpc_ok(
+                    &mut write_half,
                     request.id,
                     json!({
                         "server": ServerMeta {
@@ -346,30 +454,37 @@ async fn handle_public_connection(
                             version: env!("CARGO_PKG_VERSION").to_owned(),
                         }
                     }),
-                );
-                write_ndjson(&mut write_half, &response, SERVER_MAX_LINE_BYTES).await?;
+                )
+                .await?;
             }
             RequestOp::Watch => {
                 let (services, subscription) = state.subscribe_watch();
-                let response = OkResponsePacket::new(request.id, json!({ "services": services }));
-                write_ndjson(&mut write_half, &response, SERVER_MAX_LINE_BYTES).await?;
-                run_watch_stream(reader, write_half, subscription).await;
-                return Ok(());
+                if write_rpc_ok(&mut write_half, request.id, json!({ "services": services }))
+                    .await?
+                {
+                    let _stream_guard = active_streams.enter();
+                    run_watch_stream(reader, write_half, subscription).await;
+                    return Ok(());
+                }
             }
             RequestOp::Attach { name, cols, rows } => {
                 match state.prepare_attach(name, cols, rows).await {
                     Ok(setup) => {
-                        let response = OkResponsePacket::new(
+                        if write_rpc_ok(
+                            &mut write_half,
                             request.id,
                             AttachOkData {
                                 service: setup.service.clone(),
                                 tty: setup.tty,
                                 writable: setup.writable,
                             },
-                        );
-                        write_ndjson(&mut write_half, &response, SERVER_MAX_LINE_BYTES).await?;
-                        run_attach_stream(reader, write_half, setup, closing_rx).await;
-                        return Ok(());
+                        )
+                        .await?
+                        {
+                            let _stream_guard = active_streams.enter();
+                            run_attach_stream(reader, write_half, setup, closing_rx).await;
+                            return Ok(());
+                        }
                     }
                     Err(error) => {
                         let response = ErrResponsePacket::new(Some(request.id), error);
@@ -379,8 +494,7 @@ async fn handle_public_connection(
             }
             op => match state.handle_request(op).await {
                 Ok(data) => {
-                    let response = OkResponsePacket::new(request.id, data);
-                    write_ndjson(&mut write_half, &response, SERVER_MAX_LINE_BYTES).await?;
+                    write_rpc_ok(&mut write_half, request.id, data).await?;
                 }
                 Err(error) => {
                     let response = ErrResponsePacket::new(Some(request.id), error);
@@ -429,6 +543,14 @@ async fn run_watch_stream(
                 }
             }
             (events, closing) = subscription.next_batch() => {
+                if let Some(reason) = closing {
+                    // Prioritize manager_closing over stale state updates so subscribers
+                    // observe the closing reason immediately before the socket shuts down.
+                    let packet = WatchEvent::ManagerClosing { reason }.into_packet();
+                    let _ = write_ndjson(&mut writer, &packet, SERVER_MAX_LINE_BYTES).await;
+                    let _ = writer.shutdown().await;
+                    return;
+                }
                 for event in events {
                     if write_ndjson(&mut writer, &event.into_packet(), SERVER_MAX_LINE_BYTES)
                         .await
@@ -436,11 +558,6 @@ async fn run_watch_stream(
                     {
                         return;
                     }
-                }
-                if let Some(reason) = closing {
-                    let packet = WatchEvent::ManagerClosing { reason }.into_packet();
-                    let _ = write_ndjson(&mut writer, &packet, SERVER_MAX_LINE_BYTES).await;
-                    return;
                 }
             }
         }
@@ -625,6 +742,7 @@ async fn send_attach_closed(
 ) {
     let packet = AttachServerEvent::AttachClosed { reason, message }.into_packet();
     let _ = write_ndjson(writer, &packet, SERVER_MAX_LINE_BYTES).await;
+    let _ = writer.shutdown().await;
 }
 
 async fn handle_control_connection(
